@@ -30,13 +30,17 @@ pub const PAGE_SIZE: usize = 128;
 #[cfg(not(debug_assertions))]
 pub const PAGE_SIZE: usize = 4096;
 
+/// A scratch page is twice that of the PAGE_SIZE
+/// so that all the contents of the page are guaranteed to be fit while performing operations.
+pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
+
 #[derive(Debug, Copy, Clone)]
 #[repr(align(64))]
-pub struct RawPage([u8; PAGE_SIZE]);
+pub struct RawPage<const CAPACITY: usize = PAGE_SIZE>([u8; CAPACITY]);
 
-impl RawPage {
+impl<const CAPACITY: usize> RawPage<CAPACITY> {
     pub fn new() -> Self {
-        Self([0u8; PAGE_SIZE])
+        Self([0u8; CAPACITY])
     }
 }
 
@@ -45,12 +49,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn raw_page_size() {
-        let raw_page = RawPage::new();
+    fn check_raw_page_size() {
+        let raw_page = RawPage::<PAGE_SIZE>::new();
         assert_eq!(
             raw_page.0.len(),
             PAGE_SIZE,
             "raw page is not of size {PAGE_SIZE}"
+        )
+    }
+
+    #[test]
+    fn check_raw_scratch_size() {
+        let scratch_page = RawPage::<SCRATCH_SIZE>::new();
+        assert_eq!(
+            scratch_page.0.len(),
+            SCRATCH_SIZE,
+            "scratch page is not of size {SCRATCH_SIZE}"
         )
     }
 }
