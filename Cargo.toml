@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bin/folio"]
+members = ["bin/folio", "crates/storage"]
 
 [profile.release]
 strip = true
