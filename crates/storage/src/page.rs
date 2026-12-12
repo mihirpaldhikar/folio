@@ -76,12 +76,14 @@ impl<const CAPACITY: usize> DerefMut for RawPage<CAPACITY> {
 
 /// Represents the type of the page in BTree
 #[repr(u8)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PageType {
     /// Internal page holds keys
     Internal = 0,
     /// Leaf page holds key and value.
     Leaf = 1,
+    /// Free page is a page that is available for reuse.
+    Free = 2,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +111,7 @@ impl TryFrom<u8> for PageType {
         match value {
             0 => Ok(PageType::Internal),
             1 => Ok(PageType::Leaf),
+            2 => Ok(PageType::Free),
             _ => Err(PageError::InvalidPageType),
         }
     }
@@ -116,17 +119,17 @@ impl TryFrom<u8> for PageType {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct PageHeader {
-    magic: [u8; 4],        // 4 bytes
-    version: u8,           // 1 byte
-    page_type: PageType,   // 1 byte
-    _padding: [u8; 2],     // 2 bytes
-    next_page: PageId,     // 4 bytes
-    previous_page: PageId, // 4 bytes
-    slot_count: u16,       // 2 bytes
-    free_start: u16,       // 2 bytes
-    free_end: u16,         // 2 bytes
-    _reserved: [u8; 10],   // 10 bytes
+pub(crate) struct PageHeader {
+    magic: [u8; 4],                   // 4 bytes
+    version: u8,                      // 1 byte
+    pub(crate) page_type: PageType,   // 1 byte
+    _padding: [u8; 2],                // 2 bytes
+    pub(crate) next_page: PageId,     // 4 bytes
+    pub(crate) previous_page: PageId, // 4 bytes
+    pub(crate) slot_count: u16,       // 2 bytes
+    pub(crate) free_start: u16,       // 2 bytes
+    pub(crate) free_end: u16,         // 2 bytes
+    _reserved: [u8; 10],              // 10 bytes
 }
 
 const _: () = {
@@ -135,7 +138,7 @@ const _: () = {
 };
 
 impl PageHeader {
-    fn new(page_type: PageType) -> Self {
+    pub(crate) fn new(page_type: PageType) -> Self {
         Self {
             magic: PAGE_MAGIC,
             version: PAGE_VERSION as u8,
@@ -150,7 +153,7 @@ impl PageHeader {
         }
     }
 
-    fn write(&self, buf: &mut RawPage) {
+    pub(crate) fn write(&self, buf: &mut RawPage) {
         buf[0..4].copy_from_slice(&PAGE_MAGIC);
         buf[4] = PAGE_VERSION as u8;
         buf[5] = self.page_type as u8;
@@ -163,7 +166,7 @@ impl PageHeader {
         buf[22..32].copy_from_slice(&self._reserved);
     }
 
-    fn read(buf: &RawPage) -> Result<Self, PageError> {
+    pub(crate) fn read(buf: &RawPage) -> Result<Self, PageError> {
         let magic: [u8; 4] = buf[0..4]
             .try_into()
             .map_err(|_| PageError::CorruptedHeader)?;
