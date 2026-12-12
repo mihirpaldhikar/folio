@@ -45,7 +45,7 @@ impl BufferPool {
             let page = self.get_mut(page_id);
 
             assert_ne!(
-                header.page_type,
+                header.page_type(),
                 PageType::Free,
                 "double free on page id {page_id}"
             );
@@ -98,15 +98,14 @@ impl BufferPool {
         assert_ne!(page_id, NULL_PAGE_ID, "cannot free NULL_PAGE_ID");
 
         let page = self.get_mut(page_id);
-        let mut header = PageHeader::read(page)?;
+        let header = PageHeader::read_mut(page)?;
 
         assert_ne!(
-            header.page_type,
+            header.page_type(),
             PageType::Free,
             "double free on page id {page_id}"
         );
-        header.page_type = PageType::Free;
-        header.write(page);
+        header.page_type = PageType::Free as u8;
 
         self.freelist.push(page_id);
         Ok(())

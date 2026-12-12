@@ -19,6 +19,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+use crate::pod::Pod;
 use std::ops::{Deref, DerefMut};
 
 /// Page size for debug builds.
@@ -122,7 +123,7 @@ impl TryFrom<u8> for PageType {
 pub(crate) struct PageHeader {
     magic: [u8; 4],                   // 4 bytes
     version: u8,                      // 1 byte
-    pub(crate) page_type: PageType,   // 1 byte
+    pub(crate) page_type: u8,         // 1 byte
     _padding: [u8; 2],                // 2 bytes
     pub(crate) next_page: PageId,     // 4 bytes
     pub(crate) previous_page: PageId, // 4 bytes
@@ -131,6 +132,8 @@ pub(crate) struct PageHeader {
     pub(crate) free_end: u16,         // 2 bytes
     _reserved: [u8; 10],              // 10 bytes
 }
+
+unsafe impl Pod for PageHeader {}
 
 const _: () = {
     assert!(size_of::<PageHeader>() == PAGE_HEADER_SIZE);
@@ -142,7 +145,7 @@ impl PageHeader {
         Self {
             magic: PAGE_MAGIC,
             version: PAGE_VERSION as u8,
-            page_type,
+            page_type: page_type as u8,
             _padding: [0u8; 2],
             next_page: NULL_PAGE_ID,
             previous_page: NULL_PAGE_ID,
@@ -153,71 +156,57 @@ impl PageHeader {
         }
     }
 
-    pub(crate) fn write(&self, buf: &mut RawPage) {
-        buf[0..4].copy_from_slice(&PAGE_MAGIC);
-        buf[4] = PAGE_VERSION as u8;
-        buf[5] = self.page_type as u8;
-        buf[6..8].copy_from_slice(&self._padding);
-        buf[8..12].copy_from_slice(&self.next_page.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.previous_page.to_le_bytes());
-        buf[16..18].copy_from_slice(&self.slot_count.to_le_bytes());
-        buf[18..20].copy_from_slice(&self.free_start.to_le_bytes());
-        buf[20..22].copy_from_slice(&self.free_end.to_le_bytes());
-        buf[22..32].copy_from_slice(&self._reserved);
+    #[inline(always)]
+    pub fn page_type(&self) -> PageType {
+        PageType::try_from(self.page_type)
+            .expect("page type is validated in PageHeader::read and PageHeader::read_mut")
     }
 
-    pub(crate) fn read(buf: &RawPage) -> Result<Self, PageError> {
-        let magic: [u8; 4] = buf[0..4]
-            .try_into()
-            .map_err(|_| PageError::CorruptedHeader)?;
-        if magic != PAGE_MAGIC {
+    #[inline]
+    pub(crate) fn read<const CAPACITY: usize>(buf: &RawPage<CAPACITY>) -> Result<&Self, PageError> {
+        let header = Self::from_bytes::<Self>(&buf[..PAGE_HEADER_SIZE]);
+        if header.magic != PAGE_MAGIC {
             return Err(PageError::InvalidPageMagic);
         }
 
-        let version = buf[4];
-        if version as usize != PAGE_VERSION {
+        let version = header.version as usize;
+        if version != PAGE_VERSION {
             return Err(PageError::VersionMismatch {
                 required: PAGE_VERSION,
-                received: version as usize,
+                received: version,
             });
         }
 
-        Ok(Self {
-            magic,
-            version,
-            page_type: PageType::try_from(buf[5])?,
-            _padding: buf[6..8]
-                .try_into()
-                .map_err(|_| PageError::CorruptedHeader)?,
-            next_page: u32::from_le_bytes(
-                buf[8..12]
-                    .try_into()
-                    .map_err(|_| PageError::CorruptedHeader)?,
-            ),
-            previous_page: u32::from_le_bytes(
-                buf[12..16]
-                    .try_into()
-                    .map_err(|_| PageError::CorruptedHeader)?,
-            ),
-            slot_count: u16::from_le_bytes(
-                buf[16..18]
-                    .try_into()
-                    .map_err(|_| PageError::CorruptedHeader)?,
-            ),
-            free_start: u16::from_le_bytes(
-                buf[18..20]
-                    .try_into()
-                    .map_err(|_| PageError::CorruptedHeader)?,
-            ),
-            free_end: u16::from_le_bytes(
-                buf[20..22]
-                    .try_into()
-                    .map_err(|_| PageError::CorruptedHeader)?,
-            ),
-            _reserved: buf[22..32]
-                .try_into()
-                .map_err(|_| PageError::CorruptedHeader)?,
-        })
+        PageType::try_from(header.page_type)?;
+
+        Ok(header)
+    }
+
+    #[inline]
+    pub(crate) fn read_mut<const CAPACITY: usize>(
+        buf: &mut RawPage<CAPACITY>,
+    ) -> Result<&mut Self, PageError> {
+        let header = Self::from_bytes_mut::<Self>(&mut buf[..PAGE_HEADER_SIZE]);
+        if header.magic != PAGE_MAGIC {
+            return Err(PageError::InvalidPageMagic);
+        }
+
+        let version = header.version as usize;
+        if version != PAGE_VERSION {
+            return Err(PageError::VersionMismatch {
+                required: PAGE_VERSION,
+                received: version,
+            });
+        }
+
+        PageType::try_from(header.page_type)?;
+
+        Ok(header)
+    }
+
+    #[inline]
+    pub(crate) fn write<const CAPACITY: usize>(&self, buf: &mut RawPage<CAPACITY>) {
+        *Self::from_bytes_mut::<Self>(&mut buf[..PAGE_HEADER_SIZE]) = *self;
     }
 }
 
@@ -226,18 +215,7 @@ mod tests {
     use super::*;
 
     fn valid_header() -> PageHeader {
-        PageHeader {
-            magic: PAGE_MAGIC,
-            version: PAGE_VERSION as u8,
-            page_type: PageType::Leaf,
-            _padding: [0; 2],
-            next_page: NULL_PAGE_ID,
-            previous_page: NULL_PAGE_ID,
-            slot_count: 0,
-            free_start: PAGE_HEADER_SIZE as u16,
-            free_end: PAGE_SIZE as u16,
-            _reserved: [0; 10],
-        }
+        PageHeader::new(PageType::Leaf)
     }
 
     #[test]
