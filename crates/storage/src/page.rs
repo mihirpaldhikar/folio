@@ -305,6 +305,20 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> DerefMut
     }
 }
 
+impl<'a> LeafPage<&'a RawPage> {
+    pub(crate) fn into_val(self, key: &[u8]) -> Option<&'a [u8]> {
+        let idx = self.binary_search(key).ok()?;
+
+        let slot = *self.read_slot(idx);
+        if slot.is_tombstone() {
+            return None;
+        }
+
+        let page: &'a RawPage = self.0;
+        Some(&page[slot.val_range()])
+    }
+}
+
 impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CAPACITY> {
     pub(crate) fn open(raw: P) -> Result<Self, PageError> {
         if PageHeader::read(&*raw)?.page_type() != PageType::Leaf {
@@ -683,7 +697,7 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P
         &self[slot.key_range()]
     }
 
-    fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
+    pub(crate) fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
         let mut lo = 0;
         let mut hi = self.slot_count();
         while lo < hi {
@@ -697,15 +711,15 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P
         Err(lo)
     }
 
-    fn leftmost_child(&self) -> PageId {
+    pub(crate) fn leftmost_child(&self) -> PageId {
         self.header().leftmost_child
     }
 
-    fn child_at(&self, idx: usize) -> PageId {
+    pub(crate) fn child_at(&self, idx: usize) -> PageId {
         self.read_slot(idx).child
     }
 
-    fn lookup_child(&self, key: &[u8]) -> PageId {
+    pub(crate) fn lookup_child(&self, key: &[u8]) -> PageId {
         match self.binary_search(key) {
             Ok(idx) => self.child_at(idx),
             Err(0) => self.leftmost_child(),
@@ -856,6 +870,22 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPag
         header.free_end = write_end as u16;
 
         self[PAGE_HEADER_SIZE..].copy_from_slice(&scratch[PAGE_HEADER_SIZE..]);
+    }
+}
+
+pub(crate) enum Page<P> {
+    Leaf(LeafPage<P>),
+    Internal(InternalPage<P>),
+}
+
+impl<P: Deref<Target = RawPage>> Page<P> {
+    pub(crate) fn open(raw: P) -> Result<Self, PageError> {
+        let header = PageHeader::read(&*raw)?;
+        match header.page_type() {
+            PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
+            PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
+            PageType::Free => Err(PageError::InvalidPageType),
+        }
     }
 }
 
