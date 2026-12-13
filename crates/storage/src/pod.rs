@@ -60,4 +60,24 @@ pub unsafe trait Pod: Copy + 'static {
         assert!(ptr.is_aligned(), "unaligned slice_from_bytes_mut");
         unsafe { std::slice::from_raw_parts_mut(ptr, bytes.len() / size_of::<T>()) }
     }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: Pod guarantees no padding and no invalid bit patterns,
+        // so every byte is initialized and valid to read as u8.
+        unsafe { std::slice::from_raw_parts((self as *const Self).cast::<u8>(), size_of::<Self>()) }
+    }
+
+    #[inline]
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: any byte pattern is a valid Self for a Pod type.
+        unsafe {
+            std::slice::from_raw_parts_mut((self as *mut Self).cast::<u8>(), size_of::<Self>())
+        }
+    }
+
+    #[inline]
+    fn to_bytes(self) -> Vec<u8> {
+        self.as_bytes().to_vec()
+    }
 }
