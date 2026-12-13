@@ -219,7 +219,6 @@ impl PageHeader {
     }
 }
 
-// TODO: A support for tombstone
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct LeafSlot {
@@ -232,6 +231,38 @@ pub(crate) struct LeafSlot {
 }
 
 unsafe impl Pod for LeafSlot {}
+
+impl LeafSlot {
+    const FLAG_TOMBSTONE: u8 = 1 << 0;
+
+    pub(crate) fn is_tombstone(&self) -> bool {
+        self.flags & LeafSlot::FLAG_TOMBSTONE != 0
+    }
+
+    pub(crate) fn mark_tombstone(&mut self) {
+        self.flags |= LeafSlot::FLAG_TOMBSTONE;
+    }
+
+    #[inline(always)]
+    pub(crate) fn range(idx: usize) -> std::ops::Range<usize> {
+        let start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+        let end = start + SLOT_SIZE;
+        start..end
+    }
+
+    #[inline(always)]
+    pub(crate) fn key_range(&self) -> std::ops::Range<usize> {
+        let start = self.offset as usize;
+        let end = start + self.key_len as usize;
+        start..end
+    }
+    #[inline(always)]
+    pub(crate) fn val_range(&self) -> std::ops::Range<usize> {
+        let start = self.offset as usize + self.key_len as usize;
+        let end = start + self.val_len as usize;
+        start..end
+    }
+}
 
 const _: () = {
     assert!(size_of::<LeafSlot>() == SLOT_SIZE);
@@ -305,35 +336,48 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
 
     pub(crate) fn key_at(&self, idx: usize) -> &[u8] {
         let slot = self.read_slot(idx);
-        let start = slot.offset as usize;
-        let end = start + slot.key_len as usize;
-        &self[start..end]
+        &self[slot.key_range()]
     }
 
     pub(crate) fn val_at(&self, idx: usize) -> &[u8] {
         let slot = self.read_slot(idx);
-        let start = slot.offset as usize + slot.key_len as usize;
-        let end = start + slot.val_len as usize;
-        &self[start..end]
+        &self[slot.val_range()]
     }
 
     pub(crate) fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
         let target_head = make_key_prefix(key);
         self.slots().binary_search_by(|slot| {
-            slot.key_prefix.cmp(&target_head).then_with(|| {
-                let start = slot.offset as usize;
-                let end = start + slot.key_len as usize;
-                self[start..end].cmp(key)
-            })
+            slot.key_prefix
+                .cmp(&target_head)
+                .then_with(|| self[slot.key_range()].cmp(key))
         })
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<&[u8]> {
         let idx = self.binary_search(key).ok()?;
 
-        // TODO: check if the slot is a tombstone
+        if self.read_slot(idx).is_tombstone() {
+            return None;
+        }
 
         Some(self.val_at(idx))
+    }
+}
+
+impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CAPACITY> {
+    #[inline(always)]
+    pub(crate) fn header_mut(&mut self) -> &mut PageHeader {
+        PageHeader::from_bytes_mut(&mut self[..PAGE_HEADER_SIZE])
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_slot(&mut self, idx: usize, slot: LeafSlot) {
+        *LeafSlot::from_bytes_mut::<LeafSlot>(&mut self[LeafSlot::range(idx)]) = slot;
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_mut(&mut self, idx: usize) -> &mut LeafSlot {
+        LeafSlot::from_bytes_mut::<LeafSlot>(&mut self[LeafSlot::range(idx)])
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
@@ -346,20 +390,6 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
 
     pub(crate) fn compact(&mut self) {
         todo!()
-    }
-}
-
-impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CAPACITY> {
-    #[inline(always)]
-    pub(crate) fn header_mut(&mut self) -> &mut PageHeader {
-        PageHeader::from_bytes_mut(&mut self[..PAGE_HEADER_SIZE])
-    }
-
-    #[inline(always)]
-    pub(crate) fn write_slot(&mut self, idx: usize, slot: LeafSlot) {
-        let start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
-        let end = start + SLOT_SIZE;
-        *LeafSlot::from_bytes_mut::<LeafSlot>(&mut self[start..end]) = slot;
     }
 }
 
