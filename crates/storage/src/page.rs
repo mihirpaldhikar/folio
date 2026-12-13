@@ -37,7 +37,7 @@ pub const PAGE_SIZE: usize = 4096;
 pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
 
 /// Represents the size occupied by the page header in the page.
-pub const PAGE_HEADER_SIZE: usize = 32;
+pub const PAGE_HEADER_SIZE: usize = 20;
 
 /// Represents the version of the page. Breaking changes must bump the version.
 pub const PAGE_VERSION: usize = 1;
@@ -126,16 +126,14 @@ impl TryFrom<u8> for PageType {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct PageHeader {
-    magic: [u8; 4],                   // 4 bytes
-    version: u8,                      // 1 byte
-    pub(crate) page_type: u8,         // 1 byte
-    _padding: [u8; 2],                // 2 bytes
     pub(crate) next_page: PageId,     // 4 bytes
     pub(crate) previous_page: PageId, // 4 bytes
     pub(crate) slot_count: u16,       // 2 bytes
+    pub(crate) tombstone_count: u16,  // 2 bytes
     pub(crate) free_start: u16,       // 2 bytes
     pub(crate) free_end: u16,         // 2 bytes
-    _reserved: [u8; 10],              // 10 bytes
+    pub(crate) page_type: u8,         // 1 byte
+    _reserved: [u8; 3],               // 3 bytes
 }
 
 unsafe impl Pod for PageHeader {}
@@ -148,16 +146,14 @@ const _: () = {
 impl PageHeader {
     pub(crate) fn new(page_type: PageType) -> Self {
         Self {
-            magic: PAGE_MAGIC,
-            version: PAGE_VERSION as u8,
             page_type: page_type as u8,
-            _padding: [0u8; 2],
+            tombstone_count: 0,
             next_page: NULL_PAGE_ID,
             previous_page: NULL_PAGE_ID,
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: PAGE_SIZE as u16,
-            _reserved: [0u8; 10],
+            _reserved: [0u8; 3],
         }
     }
 
@@ -170,17 +166,6 @@ impl PageHeader {
     #[inline]
     pub(crate) fn read<const CAPACITY: usize>(buf: &RawPage<CAPACITY>) -> Result<&Self, PageError> {
         let header = Self::from_bytes::<Self>(&buf[..PAGE_HEADER_SIZE]);
-        if header.magic != PAGE_MAGIC {
-            return Err(PageError::InvalidPageMagic);
-        }
-
-        let version = header.version as usize;
-        if version != PAGE_VERSION {
-            return Err(PageError::VersionMismatch {
-                required: PAGE_VERSION,
-                received: version,
-            });
-        }
 
         PageType::try_from(header.page_type)?;
 
@@ -196,17 +181,6 @@ impl PageHeader {
         buf: &mut RawPage<CAPACITY>,
     ) -> Result<&mut Self, PageError> {
         let header = Self::from_bytes_mut::<Self>(&mut buf[..PAGE_HEADER_SIZE]);
-        if header.magic != PAGE_MAGIC {
-            return Err(PageError::InvalidPageMagic);
-        }
-
-        let version = header.version as usize;
-        if version != PAGE_VERSION {
-            return Err(PageError::VersionMismatch {
-                required: PAGE_VERSION,
-                received: version,
-            });
-        }
 
         PageType::try_from(header.page_type)?;
 
@@ -425,8 +399,6 @@ mod tests {
     fn test_valid_page_header() {
         let header = valid_header();
 
-        assert_eq!(header.magic, PAGE_MAGIC);
-        assert_eq!(header.version, PAGE_VERSION as u8);
         assert_eq!(header.next_page, NULL_PAGE_ID);
         assert_eq!(header.previous_page, NULL_PAGE_ID);
         assert_eq!(header.slot_count, 0);
