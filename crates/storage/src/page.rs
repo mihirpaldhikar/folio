@@ -37,7 +37,7 @@ pub const PAGE_SIZE: usize = 4096;
 pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
 
 /// Represents the size occupied by the page header in the page.
-pub const PAGE_HEADER_SIZE: usize = 20;
+pub const PAGE_HEADER_SIZE: usize = 24;
 
 /// Represents the version of the page. Breaking changes must bump the version.
 pub const PAGE_VERSION: usize = 1;
@@ -128,14 +128,15 @@ impl TryFrom<u8> for PageType {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct PageHeader {
-    pub(crate) next_page: PageId,     // 4 bytes
-    pub(crate) previous_page: PageId, // 4 bytes
-    pub(crate) slot_count: u16,       // 2 bytes
-    pub(crate) tombstone_count: u16,  // 2 bytes
-    pub(crate) free_start: u16,       // 2 bytes
-    pub(crate) free_end: u16,         // 2 bytes
-    pub(crate) page_type: u8,         // 1 byte
-    _reserved: [u8; 3],               // 3 bytes
+    pub(crate) next_page: PageId,      // 4 bytes
+    pub(crate) previous_page: PageId,  // 4 bytes
+    pub(crate) leftmost_child: PageId, // 4 bytes
+    pub(crate) slot_count: u16,        // 2 bytes
+    pub(crate) tombstone_count: u16,   // 2 bytes
+    pub(crate) free_start: u16,        // 2 bytes
+    pub(crate) free_end: u16,          // 2 bytes
+    pub(crate) page_type: u8,          // 1 byte
+    _reserved: [u8; 3],                // 3 bytes
 }
 
 unsafe impl Pod for PageHeader {}
@@ -152,6 +153,7 @@ impl PageHeader {
             tombstone_count: 0,
             next_page: NULL_PAGE_ID,
             previous_page: NULL_PAGE_ID,
+            leftmost_child: NULL_PAGE_ID,
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: PAGE_SIZE as u16,
@@ -206,6 +208,11 @@ pub(crate) struct LeafSlot {
     _reserved: u8,   // 1 byte
 }
 
+const _: () = {
+    assert!(size_of::<LeafSlot>() == SLOT_SIZE);
+    assert!(align_of::<LeafSlot>() == 4);
+};
+
 unsafe impl Pod for LeafSlot {}
 
 impl LeafSlot {
@@ -257,11 +264,6 @@ impl LeafSlot {
         start..end
     }
 }
-
-const _: () = {
-    assert!(size_of::<LeafSlot>() == SLOT_SIZE);
-    assert!(align_of::<LeafSlot>() == 4);
-};
 
 #[inline(always)]
 fn make_key_prefix(key: &[u8]) -> u32 {
@@ -565,6 +567,291 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
         let header = self.header_mut();
         header.slot_count = write_slot_idx as u16;
         header.tombstone_count = 0;
+        header.free_start = free_start as u16;
+        header.free_end = write_end as u16;
+
+        self[PAGE_HEADER_SIZE..].copy_from_slice(&scratch[PAGE_HEADER_SIZE..]);
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct InternalSlot {
+    offset: u16,   // 2bytes
+    key_len: u16,  // 2bytes
+    child: PageId, // 4bytes
+    key_head: u32, // 4bytes
+}
+
+const _: () = {
+    assert!(size_of::<InternalSlot>() == SLOT_SIZE);
+    assert!(align_of::<InternalSlot>() == 4);
+};
+
+unsafe impl Pod for InternalSlot {}
+
+impl InternalSlot {
+    #[inline(always)]
+    pub(crate) fn range(idx: usize) -> std::ops::Range<usize> {
+        let start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+        let end = start + SLOT_SIZE;
+        start..end
+    }
+
+    #[inline(always)]
+    pub(crate) fn payload_len(&self) -> usize {
+        self.key_len as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn key_range(&self) -> std::ops::Range<usize> {
+        let start = self.offset as usize;
+        let end = start + self.payload_len();
+        start..end
+    }
+}
+
+/// Internal page contains key and the page id referencing its childrens.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct InternalPage<P, const CAPACITY: usize = PAGE_SIZE>(P);
+
+impl<P, const CAPACITY: usize> InternalPage<P, CAPACITY> {
+    const USABLE: usize = CAPACITY - PAGE_HEADER_SIZE;
+    pub(crate) const MAX_KEY_SIZE: usize = Self::USABLE / 4;
+
+    const _CHECKS: () = {
+        assert!(CAPACITY <= u16::MAX as usize);
+    };
+}
+
+impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> Deref
+    for InternalPage<P, CAPACITY>
+{
+    type Target = RawPage<CAPACITY>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> DerefMut
+    for InternalPage<P, CAPACITY>
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P, CAPACITY> {
+    pub(crate) fn open(raw: P) -> Result<Self, PageError> {
+        if PageHeader::read(&*raw)?.page_type() != PageType::Internal {
+            return Err(PageError::InvalidPageType);
+        }
+
+        Ok(Self(raw))
+    }
+
+    #[inline(always)]
+    pub(crate) fn header(&self) -> &PageHeader {
+        PageHeader::from_bytes(&self[..PAGE_HEADER_SIZE])
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.header().slot_count as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn slots(&self) -> &[InternalSlot] {
+        let end = PAGE_HEADER_SIZE + self.slot_count() * SLOT_SIZE;
+        LeafSlot::slice_from_bytes(&self[PAGE_HEADER_SIZE..end])
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_slot(&self, idx: usize) -> &InternalSlot {
+        let end = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+        LeafSlot::from_bytes(&self[idx..end])
+    }
+
+    pub(crate) fn free_space(&self) -> usize {
+        let header = self.header();
+        header.free_end as usize - header.free_start as usize
+    }
+
+    pub(crate) fn key_at(&self, idx: usize) -> &[u8] {
+        let slot = self.read_slot(idx);
+        &self[slot.key_range()]
+    }
+
+    fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
+        let mut lo = 0;
+        let mut hi = self.slot_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.key_at(mid).cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    fn leftmost_child(&self) -> PageId {
+        self.header().leftmost_child
+    }
+
+    fn child_at(&self, idx: usize) -> PageId {
+        self.read_slot(idx).child
+    }
+
+    fn lookup_child(&self, key: &[u8]) -> PageId {
+        match self.binary_search(key) {
+            Ok(idx) => self.child_at(idx),
+            Err(0) => self.leftmost_child(),
+            Err(idx) => self.child_at(idx - 1),
+        }
+    }
+}
+
+impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P, CAPACITY> {
+    #[inline(always)]
+    pub(crate) fn header_mut(&mut self) -> &mut PageHeader {
+        PageHeader::from_bytes_mut(&mut self[..PAGE_HEADER_SIZE])
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_slot(&mut self, idx: usize, slot: InternalSlot) {
+        *InternalSlot::from_bytes_mut::<InternalSlot>(&mut self[InternalSlot::range(idx)]) = slot;
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_mut(&mut self, idx: usize) -> &mut InternalSlot {
+        InternalSlot::from_bytes_mut::<InternalSlot>(&mut self[InternalSlot::range(idx)])
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_leftmost_child(&mut self, child: PageId) {
+        let header = self.header_mut();
+        header.leftmost_child = child;
+    }
+
+    pub(crate) fn insert(&mut self, key: &[u8], right_child: PageId) -> Result<(), PageError> {
+        if key.len() > Self::MAX_KEY_SIZE {
+            return Err(PageError::EntryTooLarge);
+        }
+
+        let needed = SLOT_SIZE + key.len();
+        if self.free_space() < needed {
+            self.compact();
+            if self.free_space() < needed {
+                return Err(PageError::PageFull);
+            }
+        }
+
+        let idx = self
+            .binary_search(key)
+            .expect_err("duplicate separator key in internal page");
+
+        let old_slot_count = self.header().slot_count as usize;
+        let new_free_end = self.header().free_end as usize - key.len();
+        self[new_free_end..new_free_end + key.len()].copy_from_slice(key);
+
+        if idx < old_slot_count {
+            let start = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
+            let end = PAGE_HEADER_SIZE + old_slot_count * SLOT_SIZE;
+            self.copy_within(start..end, start + SLOT_SIZE);
+        }
+
+        self.write_slot(
+            idx,
+            InternalSlot {
+                offset: new_free_end as u16,
+                key_len: key.len() as u16,
+                child: right_child,
+                key_head: make_key_prefix(key),
+            },
+        );
+
+        let header = self.header_mut();
+        header.slot_count += 1;
+        header.free_start += SLOT_SIZE as u16;
+        header.free_end = new_free_end as u16;
+
+        Ok(())
+    }
+
+    pub(crate) fn delete_slot(&mut self, idx: usize) {
+        let slot_count = self.slot_count();
+        assert!(idx < slot_count);
+
+        let (removed_offset, removed_key_len) = {
+            let s = self.read_slot(idx);
+            (s.offset, s.key_len)
+        };
+
+        let start = PAGE_HEADER_SIZE + (idx + 1) * SLOT_SIZE;
+        let end = PAGE_HEADER_SIZE + slot_count * SLOT_SIZE;
+        self.copy_within(start..end, start - SLOT_SIZE);
+        self[end - SLOT_SIZE..end].fill(0);
+
+        let header = self.header_mut();
+        header.slot_count -= 1;
+        header.free_start -= SLOT_SIZE as u16;
+
+        if header.slot_count == 0 {
+            header.free_end = CAPACITY as u16;
+        } else if removed_offset == header.free_end {
+            header.free_end += removed_key_len;
+        }
+    }
+
+    pub(crate) fn delete_child(&mut self, child: PageId) {
+        debug_assert!(self.slot_count() > 0, "cannot remove the only child");
+
+        if self.leftmost_child() == child {
+            let first_child = self.read_slot(0).child;
+            self.set_leftmost_child(first_child);
+            self.delete_slot(0);
+            return;
+        }
+
+        let idx = (0..self.slot_count())
+            .find(|&i| self.child_at(i) == child)
+            .expect("child must exist in parent");
+        self.delete_slot(idx);
+    }
+
+    pub(crate) fn compact(&mut self) {
+        const { assert!(CAPACITY <= u16::MAX as usize) };
+
+        let mut scratch = RawPage::<CAPACITY>::new();
+        let mut write_end = CAPACITY;
+        let mut write_slot_idx = 0usize;
+
+        {
+            let old_bytes: &[u8] = &self[..];
+            for old_slot in self.slots() {
+                let payload_len = old_slot.payload_len();
+                scratch[write_end - payload_len..write_end]
+                    .copy_from_slice(&old_bytes[old_slot.key_range()]);
+                write_end -= payload_len;
+
+                let new_slot = InternalSlot {
+                    offset: write_end as u16,
+                    ..*old_slot
+                };
+
+                scratch[InternalSlot::range(write_slot_idx)].copy_from_slice(new_slot.as_bytes());
+                write_slot_idx += 1;
+            }
+        }
+
+        let free_start = PAGE_HEADER_SIZE + write_slot_idx * SLOT_SIZE;
+        debug_assert!(free_start <= write_end);
+
+        let header = self.header_mut();
+        header.slot_count = write_slot_idx as u16;
         header.free_start = free_start as u16;
         header.free_end = write_end as u16;
 
