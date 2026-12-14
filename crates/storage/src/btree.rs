@@ -24,7 +24,9 @@ use crate::page::{
     PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
 };
 use crate::pool::BufferPool;
-use std::ops::Deref;
+use std::marker::PhantomData;
+use std::ops::{Bound, Deref, RangeBounds};
+use std::range::RangeFull;
 
 const MAX_DEPTH: usize = 32;
 
@@ -151,6 +153,63 @@ impl BTree {
         }
 
         Ok(())
+    }
+
+    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, PageError>
+    where
+        K: AsRef<[u8]> + ?Sized,
+        R: RangeBounds<K>,
+    {
+        let mut curr = self.root;
+
+        if curr == NULL_PAGE_ID {
+            return Ok(BTreeIter {
+                pool: &self.pool,
+                curr_page: NULL_PAGE_ID,
+                slot_idx: 0,
+                range,
+                err: None,
+                _marker: PhantomData,
+            });
+        }
+
+        let slot_idx = loop {
+            match Page::open(self.pool.get(curr))? {
+                Page::Internal(internal) => {
+                    curr = match range.start_bound() {
+                        Bound::Included(k) | Bound::Excluded(k) => {
+                            internal.lookup_child(k.as_ref())
+                        }
+                        Bound::Unbounded => internal.leftmost_child(),
+                    };
+                }
+                Page::Leaf(leaf) => {
+                    break match range.start_bound() {
+                        Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
+                            Ok(idx) | Err(idx) => idx,
+                        },
+                        Bound::Excluded(k) => match leaf.binary_search(k.as_ref()) {
+                            Ok(idx) => idx + 1,
+                            Err(idx) => idx,
+                        },
+                        Bound::Unbounded => 0,
+                    };
+                }
+            }
+        };
+
+        Ok(BTreeIter {
+            pool: &self.pool,
+            curr_page: curr,
+            slot_idx,
+            range,
+            err: None,
+            _marker: PhantomData,
+        })
+    }
+
+    pub fn iter(&self) -> BTreeIter<'_, [u8], RangeFull> {
+        self.into_iter()
     }
 }
 
@@ -323,13 +382,94 @@ impl BTree {
     }
 }
 
+pub struct BTreeIter<'a, K: ?Sized, R> {
+    pool: &'a BufferPool,
+    curr_page: PageId,
+    slot_idx: usize,
+    range: R,
+    err: Option<PageError>,
+    _marker: PhantomData<fn(&K)>,
+}
+
+impl<'a, K, R> Iterator for BTreeIter<'a, K, R>
+where
+    K: AsRef<[u8]> + ?Sized,
+    R: RangeBounds<K>,
+{
+    type Item = Result<(&'a [u8], &'a [u8]), PageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(err) = self.err.take() {
+            return Some(Err(err));
+        }
+
+        loop {
+            if self.curr_page == NULL_PAGE_ID {
+                return None;
+            }
+
+            let leaf = match LeafPage::open(self.pool.get(self.curr_page)) {
+                Ok(leaf) => leaf,
+                Err(err) => {
+                    self.curr_page = NULL_PAGE_ID;
+                    return Some(Err(err));
+                }
+            };
+
+            if self.slot_idx >= leaf.slot_count() {
+                self.curr_page = leaf.header().next_page;
+                self.slot_idx = 0;
+                continue;
+            }
+
+            let idx = self.slot_idx;
+            self.slot_idx += 1;
+
+            let Some((k, v)) = leaf.into_entry(idx) else {
+                continue;
+            };
+
+            let in_bounds = match self.range.end_bound() {
+                Bound::Included(end) => k <= end.as_ref(),
+                Bound::Excluded(end) => k < end.as_ref(),
+                Bound::Unbounded => true,
+            };
+
+            if !in_bounds {
+                self.curr_page = NULL_PAGE_ID;
+                return None;
+            }
+
+            return Some(Ok((k, v)));
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a BTree {
+    type Item = Result<(&'a [u8], &'a [u8]), PageError>;
+    type IntoIter = BTreeIter<'a, [u8], RangeFull>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self.scan(..) {
+            Ok(iter) => iter,
+            Err(err) => BTreeIter {
+                pool: &self.pool,
+                curr_page: NULL_PAGE_ID,
+                slot_idx: 0,
+                range: ..,
+                err: Some(err),
+                _marker: PhantomData,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn oracle_test() {
+    fn init() -> (BTree, BTreeMap<Vec<u8>, Vec<u8>>) {
         let mut btree = BTree::new();
         let mut std_btree = BTreeMap::<Vec<u8>, Vec<u8>>::new();
 
@@ -341,15 +481,21 @@ mod tests {
             std_btree.insert(key.to_vec(), value.to_vec());
         }
 
+        (btree, std_btree)
+    }
+
+    #[test]
+    fn oracle_test() {
+        let (mut btree, mut std_btree) = init();
+
         btree.insert(b"hello", b"world").unwrap();
         std_btree.insert(b"hello".to_vec(), b"world".to_vec());
 
-        for (key, expected) in &std_btree {
-            let actual = btree.get(key).unwrap();
-
+        for (tree_kv, std_tree_kv) in btree.iter().zip(std_btree) {
+            let key = std_tree_kv.0;
             assert_eq!(
-                actual,
-                Some(expected.as_slice()),
+                std_tree_kv.1,
+                tree_kv.unwrap().1,
                 "Mismatch for key: {:?}",
                 key
             );
