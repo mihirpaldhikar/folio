@@ -19,8 +19,57 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-use crate::page::{Page, PageError, PageId, PageType};
+use crate::page::{
+    InternalPage, LeafPage, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, NULL_PAGE_ID, PAGE_HEADER_SIZE,
+    PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
+};
 use crate::pool::BufferPool;
+use std::ops::Deref;
+
+const MAX_DEPTH: usize = 32;
+
+struct StackKey {
+    buf: [u8; MAX_KEY_SIZE],
+    len: u16,
+}
+
+impl StackKey {
+    pub(crate) fn new(key: &[u8]) -> Result<Self, PageError> {
+        if key.len() > MAX_KEY_SIZE {
+            return Err(PageError::EntryTooLarge);
+        }
+        let mut buf = [0u8; MAX_KEY_SIZE];
+        buf[..key.len()].copy_from_slice(key);
+        Ok(Self {
+            buf,
+            len: key.len() as u16,
+        })
+    }
+}
+
+impl Deref for StackKey {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+impl AsRef<[u8]> for StackKey {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl TryFrom<&[u8]> for StackKey {
+    type Error = PageError;
+
+    fn try_from(key: &[u8]) -> Result<Self, PageError> {
+        Self::new(key)
+    }
+}
 
 pub struct BTree {
     pool: BufferPool,
@@ -44,5 +93,270 @@ impl BTree {
                 Page::Internal(internal) => current = internal.lookup_child(key),
             }
         }
+    }
+
+    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
+        if key.len() > MAX_KEY_SIZE || val.len() > MAX_INLINE_VAL_SIZE {
+            return Err(PageError::EntryTooLarge);
+        }
+
+        let mut path: Vec<PageId> = Vec::new();
+        let mut curr = self.root;
+        loop {
+            if path.len() >= MAX_DEPTH {
+                return Err(PageError::CorruptedPage);
+            }
+            match Page::open(self.pool.get(curr))? {
+                Page::Internal(internal) => {
+                    path.push(curr);
+                    curr = internal.lookup_child(key);
+                }
+                Page::Leaf(_) => break,
+            }
+        }
+
+        {
+            let mut leaf = Page::open(self.pool.get_mut(curr))?.into_leaf()?;
+            match leaf.insert(key, val) {
+                Ok(()) => return Ok(()),
+                Err(PageError::PageFull) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let mut carry = Some(self.split_leaf(curr, key, val)?);
+        while let Some((separator_key, right_id)) = carry.take() {
+            match path.pop() {
+                None => {
+                    let new_root = self.pool.alloc(PageType::Internal);
+                    let mut root_page = InternalPage::open(self.pool.get_mut(new_root))?;
+                    root_page.set_leftmost_child(self.root);
+                    root_page
+                        .insert(&separator_key, right_id)
+                        .expect("fresh root always fits one key");
+                    self.root = new_root;
+                }
+                Some(parent_id) => {
+                    let mut parent = InternalPage::open(self.pool.get_mut(parent_id))?;
+                    match parent.insert(&separator_key, right_id) {
+                        Ok(()) => {}
+                        Err(PageError::PageFull) => {
+                            carry =
+                                Some(self.split_internal(parent_id, &separator_key, right_id)?);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl BTree {
+    fn split_leaf(
+        &mut self,
+        left_id: PageId,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<(StackKey, PageId), PageError> {
+        let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
+        let mut scratch = {
+            PageHeader::with_page_size(PageType::Leaf, SCRATCH_SIZE).write(&mut scratch_raw);
+            LeafPage::open(&mut scratch_raw)?
+        };
+
+        let (old_prev, old_next) = {
+            let left = LeafPage::open(self.pool.get(left_id))?;
+            let header = left.header();
+            for (i, slot) in left.slots().iter().enumerate() {
+                if slot.is_tombstone() {
+                    continue;
+                }
+
+                scratch
+                    .insert(left.key_at(i), left.val_at(i))
+                    .expect("scratch page always fits");
+            }
+            (header.previous_page, header.next_page)
+        };
+
+        scratch.insert(key, val)?;
+
+        let count = scratch.slot_count();
+        debug_assert!(count >= 2);
+
+        let size = |i: usize| SLOT_SIZE + scratch.read_slot(i).payload_len();
+        let total: usize = (0..count).map(size).sum();
+
+        let mut left_bytes = 0;
+        let mut mid = 1;
+        let mut best = usize::MAX;
+        for i in 1..count {
+            left_bytes += size(i - 1);
+            let worst = left_bytes.max(total - left_bytes);
+            if worst < best {
+                best = worst;
+                mid = i;
+            }
+        }
+
+        let separator_key = StackKey::new(scratch.key_at(mid))?;
+
+        let right_id = self.pool.alloc(PageType::Leaf);
+        {
+            let (left_raw, right_raw) = self.pool.get_two_mut(left_id, right_id);
+
+            left_raw.fill(0);
+            let mut left_header = PageHeader::with_page_size(PageType::Leaf, PAGE_SIZE);
+            left_header.previous_page = old_prev;
+            left_header.next_page = right_id;
+            left_header.write(left_raw);
+
+            right_raw.fill(0);
+            let mut right_header = PageHeader::with_page_size(PageType::Leaf, PAGE_SIZE);
+            right_header.previous_page = left_id;
+            right_header.next_page = old_next;
+            right_header.write(right_raw);
+
+            let mut left = LeafPage::open(left_raw)?;
+            for i in 0..mid {
+                left.insert(scratch.key_at(i), scratch.val_at(i))
+                    .expect("left half must fit");
+            }
+
+            let mut right = LeafPage::open(right_raw)?;
+            for i in mid..count {
+                right
+                    .insert(scratch.key_at(i), scratch.val_at(i))
+                    .expect("right half must fit");
+            }
+        }
+
+        if old_next != NULL_PAGE_ID {
+            let next_raw = self.pool.get_mut(old_next);
+            let next_header = PageHeader::read_mut(next_raw)?;
+            next_header.previous_page = right_id;
+        }
+
+        Ok((separator_key, right_id))
+    }
+
+    fn split_internal(
+        &mut self,
+        left_id: PageId,
+        separator_key: &[u8],
+        right_child: PageId,
+    ) -> Result<(StackKey, PageId), PageError> {
+        let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
+        let mut scratch = {
+            PageHeader::with_page_size(PageType::Internal, SCRATCH_SIZE).write(&mut scratch_raw);
+            InternalPage::open(&mut scratch_raw)?
+        };
+
+        let old_leftmost = {
+            let left = InternalPage::open(self.pool.get(left_id))?;
+            for i in 0..left.slot_count() {
+                scratch
+                    .insert(left.key_at(i), left.child_at(i))
+                    .expect("scratch page always fits");
+            }
+
+            left.leftmost_child()
+        };
+
+        scratch.insert(separator_key, right_child)?;
+
+        let count = scratch.slot_count();
+        debug_assert!(count >= 3);
+
+        let size = |i: usize| SLOT_SIZE + scratch.read_slot(i).payload_len();
+        let total: usize = (0..count).map(size).sum();
+
+        let mut left_bytes = size(0);
+        let mut mid = 1;
+        let mut best = usize::MAX;
+        for i in 1..count - 1 {
+            let right_bytes = total - left_bytes - size(i);
+            let worst = left_bytes.max(right_bytes);
+            if worst < best {
+                best = worst;
+                mid = i;
+            }
+            left_bytes += size(i);
+        }
+        debug_assert!(best <= PAGE_SIZE - PAGE_HEADER_SIZE);
+
+        let promoted_key = StackKey::new(scratch.key_at(mid))?;
+        let right_leftmost = scratch.child_at(mid);
+
+        let right_id = self.pool.alloc(PageType::Internal);
+        {
+            let (left_raw, right_raw) = self.pool.get_two_mut(left_id, right_id);
+
+            left_raw.fill(0);
+            let mut left_header = PageHeader::with_page_size(PageType::Internal, PAGE_SIZE);
+            left_header.leftmost_child = old_leftmost;
+            left_header.write(left_raw);
+
+            right_raw.fill(0);
+            let mut right_header = PageHeader::with_page_size(PageType::Internal, PAGE_SIZE);
+            right_header.leftmost_child = right_leftmost;
+            right_header.write(right_raw);
+
+            let mut left = InternalPage::open(left_raw)?;
+            for i in 0..mid {
+                left.insert(scratch.key_at(i), scratch.child_at(i))
+                    .expect("left half must fit");
+            }
+
+            let mut right = InternalPage::open(right_raw)?;
+            for i in mid + 1..count {
+                right
+                    .insert(scratch.key_at(i), scratch.child_at(i))
+                    .expect("right half must fit");
+            }
+        }
+
+        Ok((promoted_key, right_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn oracle_test() {
+        let mut btree = BTree::new();
+        let mut std_btree = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+
+        for i in 0usize..20_000 {
+            let key = i.to_be_bytes();
+            let value = i.to_be_bytes();
+
+            btree.insert(&key, &value).unwrap();
+            std_btree.insert(key.to_vec(), value.to_vec());
+        }
+
+        btree.insert(b"hello", b"world").unwrap();
+        std_btree.insert(b"hello".to_vec(), b"world".to_vec());
+
+        for (key, expected) in &std_btree {
+            let actual = btree.get(key).unwrap();
+
+            assert_eq!(
+                actual,
+                Some(expected.as_slice()),
+                "Mismatch for key: {:?}",
+                key
+            );
+        }
+
+        assert_eq!(btree.get(b"missing").unwrap(), None);
+
+        assert_eq!(btree.get(b"hello").unwrap(), Some(b"world".as_slice()));
     }
 }

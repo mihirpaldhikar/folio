@@ -53,6 +53,18 @@ pub const NULL_PAGE_ID: u32 = u32::MAX;
 /// Represents the size of the slot entry in a slotted page.
 pub const SLOT_SIZE: usize = 12;
 
+pub(crate) const MAX_KEY_SIZE: usize = LeafPage::<&'static RawPage, PAGE_SIZE>::MAX_KEY_SIZE;
+pub(crate) const MAX_INLINE_VAL_SIZE: usize =
+    LeafPage::<&'static RawPage, PAGE_SIZE>::MAX_INLINE_VAL_SIZE;
+
+const _: () = {
+    assert!(
+        LeafPage::<RawPage<PAGE_SIZE>, PAGE_SIZE>::MAX_KEY_SIZE
+            == InternalPage::<RawPage<PAGE_SIZE>, PAGE_SIZE>::MAX_KEY_SIZE
+    );
+    assert!(MAX_KEY_SIZE <= u16::MAX as usize);
+};
+
 /// RawPage holds the actual page bytes. It doesn't know what those bytes represent.
 #[derive(Debug, Copy, Clone)]
 #[repr(align(64))]
@@ -94,6 +106,8 @@ pub enum PageType {
 pub enum PageError {
     #[error("page header appears to corrupted")]
     CorruptedHeader,
+    #[error("page appears to corrupted")]
+    CorruptedPage,
     #[error("page has invalid magic number")]
     InvalidPageMagic,
     #[error("page has invalid page type")]
@@ -148,6 +162,10 @@ const _: () = {
 
 impl PageHeader {
     pub(crate) fn new(page_type: PageType) -> Self {
+        Self::with_page_size(page_type, PAGE_SIZE)
+    }
+
+    pub(crate) fn with_page_size(page_type: PageType, page_size: usize) -> Self {
         Self {
             page_type: page_type as u8,
             tombstone_count: 0,
@@ -156,7 +174,7 @@ impl PageHeader {
             leftmost_child: NULL_PAGE_ID,
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
-            free_end: PAGE_SIZE as u16,
+            free_end: page_size as u16,
             _reserved: [0u8; 3],
         }
     }
@@ -173,7 +191,7 @@ impl PageHeader {
 
         PageType::try_from(header.page_type)?;
 
-        if header.free_end >= header.free_start {
+        if header.free_start >= header.free_end {
             return Err(PageError::CorruptedHeader);
         }
 
@@ -352,8 +370,7 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
 
     #[inline(always)]
     pub(crate) fn read_slot(&self, idx: usize) -> &LeafSlot {
-        let end = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
-        LeafSlot::from_bytes(&self[idx..end])
+        LeafSlot::from_bytes(&self[LeafSlot::range(idx)])
     }
 
     pub(crate) fn free_space(&self) -> usize {
@@ -590,7 +607,7 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-struct InternalSlot {
+pub(crate) struct InternalSlot {
     offset: u16,   // 2bytes
     key_len: u16,  // 2bytes
     child: PageId, // 4bytes
@@ -683,8 +700,7 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P
 
     #[inline(always)]
     pub(crate) fn read_slot(&self, idx: usize) -> &InternalSlot {
-        let end = PAGE_HEADER_SIZE + idx * SLOT_SIZE;
-        LeafSlot::from_bytes(&self[idx..end])
+        LeafSlot::from_bytes(&self[InternalSlot::range(idx)])
     }
 
     pub(crate) fn free_space(&self) -> usize {
@@ -885,6 +901,22 @@ impl<P: Deref<Target = RawPage>> Page<P> {
             PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
             PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
             PageType::Free => Err(PageError::InvalidPageType),
+        }
+    }
+}
+
+impl<P> Page<P> {
+    pub(crate) fn into_leaf(self) -> Result<LeafPage<P>, PageError> {
+        match self {
+            Page::Leaf(leaf) => Ok(leaf),
+            Page::Internal(_) => Err(PageError::InvalidPageType),
+        }
+    }
+
+    pub(crate) fn into_internal(self) -> Result<InternalPage<P>, PageError> {
+        match self {
+            Page::Internal(internal) => Ok(internal),
+            Page::Leaf(_) => Err(PageError::InvalidPageType),
         }
     }
 }
