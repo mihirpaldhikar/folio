@@ -148,15 +148,6 @@ impl TryFrom<u8> for PageType {
     }
 }
 
-#[inline(always)]
-fn make_key_prefix(key: &[u8]) -> u32 {
-    assert!(key.len() >= 4, "key len must be >= 4");
-    let mut buf = [0u8; 4];
-    let n = key.len().min(4);
-    buf[..n].copy_from_slice(&key[..n]);
-    u32::from_be_bytes(buf)
-}
-
 pub(crate) enum Page<P> {
     Leaf(LeafPage<P>),
     Internal(InternalPage<P>),

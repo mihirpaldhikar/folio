@@ -23,6 +23,7 @@ use crate::page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageError, PageHeader, PageId, PageType, RawPage, SLOT_SIZE,
 };
 use crate::pod::Pod;
+use crate::{HasKeyHead, branchless_binary_search};
 use std::ops::{Deref, DerefMut};
 
 #[repr(C)]
@@ -40,6 +41,17 @@ const _: () = {
 };
 
 unsafe impl Pod for InternalSlot {}
+
+impl HasKeyHead for InternalSlot {
+    #[inline(always)]
+    fn key_head(&self) -> u32 {
+        self.key_head
+    }
+    #[inline(always)]
+    fn key_range(&self) -> std::ops::Range<usize> {
+        self.key_range()
+    }
+}
 
 impl InternalSlot {
     #[inline(always)]
@@ -134,17 +146,7 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P
     }
 
     pub(crate) fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
-        let mut lo = 0;
-        let mut hi = self.slot_count();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match self.key_at(mid).cmp(key) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return Ok(mid),
-            }
-        }
-        Err(lo)
+        branchless_binary_search(self.slots(), &self[..], key)
     }
 
     pub(crate) fn leftmost_child(&self) -> PageId {
@@ -241,7 +243,7 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPag
                 offset: new_free_end as u16,
                 key_len: key.len() as u16,
                 child: right_child,
-                key_head: crate::page::make_key_prefix(key),
+                key_head: InternalSlot::make_key_head(key),
             },
         );
 

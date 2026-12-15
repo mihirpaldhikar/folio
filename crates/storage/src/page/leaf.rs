@@ -23,17 +23,18 @@ use crate::page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, PageError, PageHeader, PageType, RawPage, SLOT_SIZE,
 };
 use crate::pod::Pod;
+use crate::{HasKeyHead, branchless_binary_search};
 use std::ops::{Deref, DerefMut};
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct LeafSlot {
-    key_prefix: u32, // 4 bytes
-    offset: u16,     // 2 bytes
-    key_len: u16,    // 2 bytes
-    val_len: u16,    // 2 bytes
-    flags: u8,       // 1 byte
-    _reserved: u8,   // 1 byte
+    key_head: u32, // 4 bytes
+    offset: u16,   // 2 bytes
+    key_len: u16,  // 2 bytes
+    val_len: u16,  // 2 bytes
+    flags: u8,     // 1 byte
+    _reserved: u8, // 1 byte
 }
 
 const _: () = {
@@ -42,6 +43,17 @@ const _: () = {
 };
 
 unsafe impl Pod for LeafSlot {}
+
+impl HasKeyHead for LeafSlot {
+    #[inline(always)]
+    fn key_head(&self) -> u32 {
+        self.key_head
+    }
+    #[inline(always)]
+    fn key_range(&self) -> std::ops::Range<usize> {
+        self.key_range()
+    }
+}
 
 impl LeafSlot {
     const FLAG_TOMBSTONE: u8 = 1 << 0;
@@ -209,12 +221,7 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
     }
 
     pub(crate) fn binary_search(&self, key: &[u8]) -> Result<usize, usize> {
-        let target_head = crate::page::make_key_prefix(key);
-        self.slots().binary_search_by(|slot| {
-            slot.key_prefix
-                .cmp(&target_head)
-                .then_with(|| self[slot.key_range()].cmp(key))
-        })
+        branchless_binary_search(self.slots(), &self[..], key)
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<&[u8]> {
@@ -336,7 +343,7 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                 self.write_slot(
                     idx,
                     LeafSlot {
-                        key_prefix: crate::page::make_key_prefix(key),
+                        key_head: LeafSlot::make_key_head(key),
                         offset: offset as u16,
                         key_len: key.len() as u16,
                         val_len: val.len() as u16,
