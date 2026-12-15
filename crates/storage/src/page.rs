@@ -28,14 +28,6 @@ pub(crate) use internal::InternalPage;
 pub(crate) use leaf::LeafPage;
 use std::ops::{Deref, DerefMut};
 
-/// Page size for debug builds.
-///
-/// Lower page size helps in visualizing the layout.
-#[cfg(debug_assertions)]
-pub const PAGE_SIZE: usize = 128;
-
-/// Page size for release builds.
-#[cfg(not(debug_assertions))]
 pub const PAGE_SIZE: usize = 4096;
 
 /// A scratch page is twice that of the PAGE_SIZE
