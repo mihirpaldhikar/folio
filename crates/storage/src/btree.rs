@@ -211,12 +211,10 @@ impl BTree {
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
     {
-        let mut curr = self.root;
-
-        if curr == NULL_PAGE_ID {
+        if self.root == NULL_PAGE_ID {
             return Ok(BTreeIter {
                 pool: &self.pool,
-                curr_page: NULL_PAGE_ID,
+                leaf: None,
                 slot_idx: 0,
                 range,
                 err: None,
@@ -224,7 +222,18 @@ impl BTree {
             });
         }
 
-        let slot_idx = loop {
+        let mut curr = self.root;
+        let mut depth = 0;
+
+        let (leaf, slot_idx) = loop {
+            depth += 1;
+            if depth > MAX_DEPTH {
+                return Err(PageError::CorruptedPage);
+            }
+            if curr == NULL_PAGE_ID {
+                return Err(PageError::CorruptedPage);
+            }
+
             match Page::open(self.pool.get(curr))? {
                 Page::Internal(internal) => {
                     curr = match range.start_bound() {
@@ -235,7 +244,7 @@ impl BTree {
                     };
                 }
                 Page::Leaf(leaf) => {
-                    break match range.start_bound() {
+                    let slot_idx = match range.start_bound() {
                         Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
                             Ok(idx) | Err(idx) => idx,
                         },
@@ -245,13 +254,14 @@ impl BTree {
                         },
                         Bound::Unbounded => 0,
                     };
+                    break (leaf, slot_idx);
                 }
             }
         };
 
         Ok(BTreeIter {
             pool: &self.pool,
-            curr_page: curr,
+            leaf: Some(leaf),
             slot_idx,
             range,
             err: None,
@@ -546,7 +556,7 @@ impl BTree {
 
 pub struct BTreeIter<'a, K: ?Sized, R> {
     pool: &'a BufferPool,
-    curr_page: PageId,
+    leaf: Option<LeafPage<&'a RawPage>>,
     slot_idx: usize,
     range: R,
     err: Option<PageError>,
@@ -564,23 +574,21 @@ where
         if let Some(err) = self.err.take() {
             return Some(Err(err));
         }
+        let pool = self.pool;
 
         loop {
-            if self.curr_page == NULL_PAGE_ID {
-                return None;
-            }
-
-            let leaf = match LeafPage::open(self.pool.get(self.curr_page)) {
-                Ok(leaf) => leaf,
-                Err(err) => {
-                    self.curr_page = NULL_PAGE_ID;
-                    return Some(Err(err));
-                }
-            };
+            let leaf = self.leaf?;
 
             if self.slot_idx >= leaf.slot_count() {
-                self.curr_page = leaf.header().next_page;
+                let next = leaf.header().next_page;
                 self.slot_idx = 0;
+                self.leaf = None;
+                if next != NULL_PAGE_ID {
+                    match LeafPage::open(pool.get(next)) {
+                        Ok(l) => self.leaf = Some(l),
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
                 continue;
             }
 
@@ -596,12 +604,10 @@ where
                 Bound::Excluded(end) => k < end.as_ref(),
                 Bound::Unbounded => true,
             };
-
             if !in_bounds {
-                self.curr_page = NULL_PAGE_ID;
+                self.leaf = None;
                 return None;
             }
-
             return Some(Ok((k, v)));
         }
     }
@@ -616,7 +622,7 @@ impl<'a> IntoIterator for &'a BTree {
             Ok(iter) => iter,
             Err(err) => BTreeIter {
                 pool: &self.pool,
-                curr_page: NULL_PAGE_ID,
+                leaf: None,
                 slot_idx: 0,
                 range: ..,
                 err: Some(err),
