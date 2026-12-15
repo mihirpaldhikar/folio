@@ -98,7 +98,7 @@ impl LeafSlot {
 pub(crate) struct LeafPage<P, const CAPACITY: usize = PAGE_SIZE>(pub(crate) P);
 
 impl<P, const CAPACITY: usize> LeafPage<P, CAPACITY> {
-    const USABLE: usize = CAPACITY - PAGE_HEADER_SIZE;
+    pub(crate) const USABLE: usize = CAPACITY - PAGE_HEADER_SIZE;
     pub(crate) const MAX_KEY_SIZE: usize = Self::USABLE / 4;
     pub(crate) const MAX_INLINE_VAL_SIZE: usize = Self::USABLE / 2 - SLOT_SIZE - Self::MAX_KEY_SIZE;
 
@@ -172,6 +172,14 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
     pub(crate) fn live_slot_count(&self) -> usize {
         let header = self.header();
         header.slot_count as usize - header.tombstone_count as usize
+    }
+
+    pub(crate) fn live_bytes(&self) -> usize {
+        self.slots()
+            .iter()
+            .filter(|s| !s.is_tombstone())
+            .map(|s| SLOT_SIZE + s.payload_len())
+            .sum()
     }
 
     #[inline(always)]

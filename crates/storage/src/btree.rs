@@ -20,8 +20,9 @@
  * SOFTWARE.
  */
 use crate::page::{
-    InternalPage, LeafPage, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, NULL_PAGE_ID, PAGE_HEADER_SIZE,
-    PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
+    InternalPage, LeafPage, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, MIN_FILL, NULL_PAGE_ID,
+    PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage,
+    SCRATCH_SIZE, SLOT_SIZE,
 };
 use crate::pool::BufferPool;
 use std::marker::PhantomData;
@@ -162,6 +163,47 @@ impl BTree {
         }
 
         Ok(())
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> Result<bool, PageError> {
+        if key.len() > MAX_KEY_SIZE {
+            return Ok(false); // such a key cannot exist
+        }
+
+        let mut path = [(NULL_PAGE_ID, 0usize); MAX_DEPTH];
+        let mut depth = 0usize;
+        let mut curr = self.root;
+        loop {
+            if depth >= MAX_DEPTH {
+                return Err(PageError::CorruptedPage);
+            }
+            match Page::open(self.pool.get(curr))? {
+                Page::Internal(internal) => {
+                    let pos = internal.child_pos(key);
+                    path[depth] = (curr, pos);
+                    depth += 1;
+                    curr = internal.child_at_pos(pos);
+                }
+                Page::Leaf(leaf) => {
+                    if leaf.into_val(key).is_none() {
+                        return Ok(false);
+                    }
+                    break;
+                }
+            }
+        }
+
+        let underfull = {
+            let mut leaf = Page::open(self.pool.get_mut(curr))?.into_leaf()?;
+            let removed = leaf.delete(key);
+            debug_assert!(removed);
+            leaf.live_bytes() < MIN_FILL
+        };
+
+        if underfull && depth > 0 {
+            self.rebalance_up(&path[..depth])?;
+        }
+        Ok(true)
     }
 
     pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, PageError>
@@ -391,6 +433,117 @@ impl BTree {
     }
 }
 
+impl BTree {
+    fn rebalance_up(&mut self, path: &[(PageId, usize)]) -> Result<(), PageError> {
+        let mut level = path.len();
+        while level > 0 {
+            level -= 1;
+            let (parent_id, pos) = path[level];
+
+            if !self.try_merge_child(parent_id, pos)? {
+                return Ok(());
+            }
+
+            let (slots, used) = {
+                let p = InternalPage::open(self.pool.get(parent_id))?;
+                (p.slot_count(), p.used_bytes())
+            };
+
+            if level == 0 {
+                if slots == 0 {
+                    let only = InternalPage::open(self.pool.get(parent_id))?.leftmost_child();
+                    self.root = only;
+                    self.pool.free(parent_id)?;
+                }
+                return Ok(());
+            }
+
+            if used >= MIN_FILL {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn try_merge_child(&mut self, parent_id: PageId, pos: usize) -> Result<bool, PageError> {
+        let slot_count = InternalPage::open(self.pool.get(parent_id))?.slot_count();
+
+        let candidates = [pos.checked_sub(1), (pos < slot_count).then_some(pos)];
+        for sep_idx in candidates.into_iter().flatten() {
+            if self.merge_pair(parent_id, sep_idx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn merge_pair(&mut self, parent_id: PageId, sep_idx: usize) -> Result<bool, PageError> {
+        let (left_id, right_id, sep) = {
+            let parent = InternalPage::open(self.pool.get(parent_id))?;
+            (
+                parent.child_at_pos(sep_idx),
+                parent.child_at_pos(sep_idx + 1),
+                StackKey::new(parent.key_at(sep_idx))?,
+            )
+        };
+
+        let fits = match (
+            Page::open(self.pool.get(left_id))?,
+            Page::open(self.pool.get(right_id))?,
+        ) {
+            (Page::Leaf(l), Page::Leaf(r)) => l.live_bytes() + r.live_bytes() <= MERGE_LIMIT,
+            (Page::Internal(l), Page::Internal(r)) => {
+                l.used_bytes() + r.used_bytes() + SLOT_SIZE + sep.len() <= MERGE_LIMIT
+            }
+            _ => return Err(PageError::CorruptedPage),
+        };
+        if !fits {
+            return Ok(false);
+        }
+
+        let leaf_next = {
+            let (left_raw, right_raw) = self.pool.get_two_mut(left_id, right_id);
+            match Page::open(left_raw)? {
+                Page::Leaf(mut left) => {
+                    let right = LeafPage::open(right_raw)?;
+                    left.compact();
+                    for i in 0..right.slot_count() {
+                        if right.read_slot(i).is_tombstone() {
+                            continue;
+                        }
+                        left.insert(right.key_at(i), right.val_at(i))
+                            .expect("live bytes were checked to fit");
+                    }
+                    let next = right.header().next_page;
+                    left.header_mut().next_page = next;
+                    Some(next)
+                }
+                Page::Internal(mut left) => {
+                    let right = InternalPage::open(right_raw)?;
+                    left.insert(&sep, right.leftmost_child())
+                        .expect("used bytes were checked to fit");
+                    for i in 0..right.slot_count() {
+                        left.insert(right.key_at(i), right.child_at(i))
+                            .expect("used bytes were checked to fit");
+                    }
+                    None
+                }
+            }
+        };
+
+        InternalPage::open(self.pool.get_mut(parent_id))?.delete_slot(sep_idx);
+
+        if let Some(next) = leaf_next {
+            if next != NULL_PAGE_ID {
+                PageHeader::read_mut(self.pool.get_mut(next))?.previous_page = left_id;
+            }
+        }
+
+        self.pool.free(right_id)?;
+        Ok(true)
+    }
+}
+
 pub struct BTreeIter<'a, K: ?Sized, R> {
     pool: &'a BufferPool,
     curr_page: PageId,
@@ -513,5 +666,21 @@ mod tests {
         assert_eq!(btree.get(b"missing").unwrap(), None);
 
         assert_eq!(btree.get(b"hello").unwrap(), Some(b"world".as_slice()));
+    }
+
+    #[test]
+    fn delete_test() {
+        let (mut btree, _) = init();
+
+        for i in 0usize..20_000 {
+            let key = i.to_be_bytes();
+            btree.delete(&key).unwrap();
+        }
+
+        for i in 0usize..20_000 {
+            let key = i.to_be_bytes();
+            let val = btree.get(&key).unwrap();
+            assert!(val.is_none(), "entry for key {i} must not exist")
+        }
     }
 }

@@ -62,6 +62,9 @@ pub const SLOT_SIZE: usize = 12;
 pub(crate) const MAX_KEY_SIZE: usize = LeafPage::<&'static RawPage, PAGE_SIZE>::MAX_KEY_SIZE;
 pub(crate) const MAX_INLINE_VAL_SIZE: usize =
     LeafPage::<&'static RawPage, PAGE_SIZE>::MAX_INLINE_VAL_SIZE;
+pub(crate) const USABLE: usize = LeafPage::<&'static RawPage, PAGE_SIZE>::USABLE;
+pub(crate) const MIN_FILL: usize = USABLE / 4;
+pub(crate) const MERGE_LIMIT: usize = USABLE * 3 / 4;
 
 const _: () = {
     assert!(

@@ -162,6 +162,28 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P
             Err(idx) => self.child_at(idx - 1),
         }
     }
+
+    pub(crate) fn child_pos(&self, key: &[u8]) -> usize {
+        match self.binary_search(key) {
+            Ok(i) => i + 1,
+            Err(i) => i,
+        }
+    }
+
+    pub(crate) fn child_at_pos(&self, pos: usize) -> PageId {
+        if pos == 0 {
+            self.leftmost_child()
+        } else {
+            self.child_at(pos - 1)
+        }
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.slots()
+            .iter()
+            .map(|s| SLOT_SIZE + s.payload_len())
+            .sum()
+    }
 }
 
 impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P, CAPACITY> {
