@@ -217,6 +217,7 @@ impl BTree {
                 leaf: None,
                 slot_idx: 0,
                 hops: 0,
+                slot_count: 0,
                 range,
                 err: None,
                 _marker: PhantomData,
@@ -265,6 +266,7 @@ impl BTree {
             leaf: Some(leaf),
             slot_idx,
             hops: 0,
+            slot_count: leaf.slot_count(),
             range,
             err: None,
             _marker: PhantomData,
@@ -560,6 +562,7 @@ pub struct BTreeIter<'a, K: ?Sized, R> {
     pool: &'a BufferPool,
     leaf: Option<LeafPage<&'a RawPage>>,
     slot_idx: usize,
+    slot_count: usize,
     hops: usize,
     range: R,
     err: Option<PageError>,
@@ -582,9 +585,10 @@ where
         loop {
             let leaf = self.leaf?;
 
-            if self.slot_idx >= leaf.slot_count() {
+            if self.slot_idx >= self.slot_count {
                 let next = leaf.header().next_page;
                 self.slot_idx = 0;
+                self.slot_count = 0;
                 self.leaf = None;
                 if next != NULL_PAGE_ID {
                     self.hops += 1;
@@ -592,7 +596,10 @@ where
                         return Some(Err(PageError::CorruptedPage));
                     }
                     match LeafPage::open(pool.get(next)) {
-                        Ok(l) => self.leaf = Some(l),
+                        Ok(l) => {
+                            self.slot_count = l.slot_count();
+                            self.leaf = Some(l);
+                        }
                         Err(e) => return Some(Err(e)),
                     }
                 }
@@ -634,6 +641,7 @@ impl<'a> IntoIterator for &'a BTree {
                 leaf: None,
                 slot_idx: 0,
                 hops: 0,
+                slot_count: 0,
                 range: ..,
                 err: Some(err),
                 _marker: PhantomData,
