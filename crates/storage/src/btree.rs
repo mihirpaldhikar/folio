@@ -102,15 +102,19 @@ impl BTree {
             return Err(PageError::EntryTooLarge);
         }
 
-        let mut path: Vec<PageId> = Vec::new();
+        let mut path = [NULL_PAGE_ID; MAX_DEPTH];
+        let mut depth = 0usize;
+
         let mut curr = self.root;
         loop {
-            if path.len() >= MAX_DEPTH {
+            if depth >= MAX_DEPTH {
                 return Err(PageError::CorruptedPage);
             }
             match Page::open(self.pool.get(curr))? {
                 Page::Internal(internal) => {
-                    path.push(curr);
+                    path[depth] = curr;
+                    depth += 1;
+
                     curr = internal.lookup_child(key);
                 }
                 Page::Leaf(_) => break,
@@ -128,7 +132,12 @@ impl BTree {
 
         let mut carry = Some(self.split_leaf(curr, key, val)?);
         while let Some((separator_key, right_id)) = carry.take() {
-            match path.pop() {
+            let parent_id = depth.checked_sub(1).map(|d| {
+                depth = d;
+                path[d]
+            });
+
+            match parent_id {
                 None => {
                     let new_root = self.pool.alloc(PageType::Internal);
                     let mut root_page = InternalPage::open(self.pool.get_mut(new_root))?;
