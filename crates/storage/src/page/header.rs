@@ -27,6 +27,7 @@ use crate::pod::Pod;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct PageHeader {
+    pub(crate) checksum: u32,          // 4 bytes
     pub(crate) next_page: PageId,      // 4 bytes
     pub(crate) previous_page: PageId,  // 4 bytes
     pub(crate) leftmost_child: PageId, // 4 bytes
@@ -52,6 +53,7 @@ impl PageHeader {
 
     pub(crate) fn with_page_size(page_type: PageType, page_size: usize) -> Self {
         Self {
+            checksum: 0,
             page_type: page_type as u8,
             tombstone_count: 0,
             next_page: NULL_PAGE_ID,

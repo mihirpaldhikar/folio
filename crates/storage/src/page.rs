@@ -23,6 +23,7 @@ mod header;
 mod internal;
 mod leaf;
 
+use crate::pod::Pod;
 pub(crate) use header::PageHeader;
 pub(crate) use internal::InternalPage;
 pub(crate) use leaf::LeafPage;
@@ -35,7 +36,7 @@ pub const PAGE_SIZE: usize = 4096;
 pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
 
 /// Represents the size occupied by the page header in the page.
-pub const PAGE_HEADER_SIZE: usize = 24;
+pub const PAGE_HEADER_SIZE: usize = 28;
 
 /// Represents the version of the page. Breaking changes must bump the version.
 pub const PAGE_VERSION: usize = 1;
@@ -58,6 +59,9 @@ pub(crate) const USABLE: usize = LeafPage::<&'static RawPage, PAGE_SIZE>::USABLE
 pub(crate) const MIN_FILL: usize = USABLE / 4;
 pub(crate) const MERGE_LIMIT: usize = USABLE * 3 / 4;
 
+const CHECKSUM_START: usize = std::mem::offset_of!(PageHeader, checksum);
+const CHECKSUM_END: usize = CHECKSUM_START + size_of::<u32>();
+
 const _: () = {
     assert!(
         LeafPage::<RawPage<PAGE_SIZE>, PAGE_SIZE>::MAX_KEY_SIZE
@@ -71,12 +75,6 @@ const _: () = {
 #[repr(align(64))]
 pub struct RawPage<const CAPACITY: usize = PAGE_SIZE>([u8; CAPACITY]);
 
-impl<const CAPACITY: usize> RawPage<CAPACITY> {
-    pub fn new() -> Self {
-        Self([0u8; CAPACITY])
-    }
-}
-
 impl<const CAPACITY: usize> Deref for RawPage<CAPACITY> {
     type Target = [u8; CAPACITY];
 
@@ -88,6 +86,40 @@ impl<const CAPACITY: usize> Deref for RawPage<CAPACITY> {
 impl<const CAPACITY: usize> DerefMut for RawPage<CAPACITY> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
+    }
+}
+
+impl<const CAPACITY: usize> RawPage<CAPACITY> {
+    pub fn new() -> Self {
+        Self([0u8; CAPACITY])
+    }
+}
+
+impl<const CAPACITY: usize> RawPage<CAPACITY> {
+    const _CHECKSUM_BOUNDS: () = {
+        assert!(CHECKSUM_END <= PAGE_HEADER_SIZE);
+        assert!(PAGE_HEADER_SIZE <= CAPACITY);
+    };
+
+    #[inline]
+    pub(crate) fn compute_checksum(&self) -> u32 {
+        let head = crc32c::crc32c(&self[..CHECKSUM_START]);
+        crc32c::crc32c_append(head, &self[CHECKSUM_END..])
+    }
+
+    #[inline]
+    pub(crate) fn update_checksum(&mut self) {
+        let crc = self.compute_checksum();
+        PageHeader::from_bytes_mut::<PageHeader>(&mut self[..PAGE_HEADER_SIZE]).checksum = crc;
+    }
+
+    #[inline]
+    pub(crate) fn verify_checksum(&self) -> Result<(), PageError> {
+        let expected = PageHeader::from_bytes::<PageHeader>(&self[..PAGE_HEADER_SIZE]).checksum;
+        if expected != self.compute_checksum() {
+            return Err(PageError::CorruptedPage);
+        }
+        Ok(())
     }
 }
 
@@ -207,5 +239,39 @@ mod tests {
         assert_eq!(header.next_page, NULL_PAGE_ID);
         assert_eq!(header.previous_page, NULL_PAGE_ID);
         assert_eq!(header.slot_count, 0);
+    }
+
+    #[test]
+    fn page_checksum_catches_corruption() {
+        let mut raw_leaf = RawPage::<PAGE_SIZE>::new();
+        let header = PageHeader::new(PageType::Leaf);
+        header.write(&mut raw_leaf);
+        let mut leaf = LeafPage(&mut raw_leaf);
+        leaf.insert(b"key1", b"val1").unwrap();
+        leaf.update_checksum();
+        assert!(leaf.verify_checksum().is_ok());
+
+        // Flip 1 bit in the payload area
+        raw_leaf[PAGE_SIZE - 1] ^= 0x01;
+        assert!(matches!(
+            raw_leaf.verify_checksum(),
+            Err(PageError::CorruptedPage)
+        ));
+
+        let mut raw_internal = RawPage::<PAGE_SIZE>::new();
+        let header = PageHeader::new(PageType::Internal);
+        header.write(&mut raw_internal);
+        let mut internal = InternalPage(&mut raw_internal);
+        internal.set_leftmost_child(1);
+        internal.insert(b"sep1", 2).unwrap();
+        internal.update_checksum();
+        assert!(internal.verify_checksum().is_ok());
+
+        // Flip 1 bit in the slot area
+        raw_internal[PAGE_HEADER_SIZE] ^= 0x80;
+        assert!(matches!(
+            raw_internal.verify_checksum(),
+            Err(PageError::CorruptedPage)
+        ));
     }
 }
