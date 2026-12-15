@@ -110,4 +110,8 @@ impl BufferPool {
         self.freelist.push(page_id);
         Ok(())
     }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
 }
