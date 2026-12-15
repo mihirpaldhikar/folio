@@ -25,6 +25,8 @@ mod page;
 mod pod;
 mod pool;
 
+pub use btree::{BTree, BTreeIter};
+
 pub trait HasKeyHead {
     fn key_head(&self) -> u32;
     fn key_range(&self) -> std::ops::Range<usize>;

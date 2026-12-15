@@ -5,3 +5,10 @@ edition = "2024"
 
 [dependencies]
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "btree_benchmarks"
+harness = false
