@@ -34,10 +34,7 @@ pub trait HasKeyHead {
     #[inline(always)]
     fn make_key_head(key: &[u8]) -> u32 {
         assert!(key.len() >= 4, "key len must be >= 4");
-        let mut buf = [0u8; 4];
-        let n = key.len().min(4);
-        buf[..n].copy_from_slice(&key[..n]);
-        u32::from_be_bytes(buf)
+        u32::from_be_bytes([key[0], key[1], key[2], key[3]])
     }
 }
 
@@ -76,17 +73,24 @@ pub fn branchless_binary_search<S: HasKeyHead>(
         std::cmp::Ordering::Less => {}
     }
 
-    let next = idx + 1;
-    if next >= slots.len() || slots[next].key_head() != target_head {
-        return Err(next);
+    let mut lo = idx + 1;
+    if lo >= slots.len() || slots[lo].key_head() != target_head {
+        return Err(lo);
     }
 
-    match slots[next..].binary_search_by(|s| {
-        s.key_head()
-            .cmp(&target_head)
-            .then_with(|| bytes[s.key_range()].cmp(key))
-    }) {
-        Ok(pos) => Ok(next + pos),
-        Err(pos) => Err(next + pos),
+    let mut hi = slots.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if slots[mid].key_head() != target_head {
+            hi = mid;
+            continue;
+        }
+        match bytes[slots[mid].key_range()].cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Ok(mid),
+        }
     }
+
+    Err(lo)
 }
