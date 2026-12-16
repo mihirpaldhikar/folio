@@ -173,7 +173,7 @@ impl BTree {
         let mut path = [(NULL_PAGE_ID, 0usize); MAX_DEPTH];
         let mut depth = 0usize;
         let mut curr = self.root;
-        loop {
+        let slot_idx = loop {
             if depth >= MAX_DEPTH {
                 return Err(PageError::CorruptedPage);
             }
@@ -184,18 +184,16 @@ impl BTree {
                     depth += 1;
                     curr = internal.child_at_pos(pos);
                 }
-                Page::Leaf(leaf) => {
-                    if leaf.into_val(key).is_none() {
-                        return Ok(false);
-                    }
-                    break;
-                }
+                Page::Leaf(leaf) => match leaf.binary_search(key) {
+                    Ok(idx) if !leaf.read_slot(idx).is_tombstone() => break idx,
+                    _ => return Ok(false),
+                },
             }
-        }
+        };
 
         let underfull = {
-            let mut leaf = Page::open(self.pool.get_mut(curr))?.into_leaf()?;
-            let removed = leaf.delete(key);
+            let mut leaf = LeafPage(self.pool.get_mut(curr));
+            let removed = leaf.delete_at(slot_idx);
             debug_assert!(removed);
             leaf.live_bytes() < MIN_FILL
         };

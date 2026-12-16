@@ -394,12 +394,7 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
         new_free_end
     }
 
-    pub(crate) fn delete(&mut self, key: &[u8]) -> bool {
-        let idx = match self.binary_search(key) {
-            Ok(idx) => idx,
-            Err(_) => return false,
-        };
-
+    pub(crate) fn delete_at(&mut self, idx: usize) -> bool {
         let slot = self.slot_mut(idx);
         if slot.is_tombstone() {
             return false;
@@ -414,6 +409,13 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
             self.reset();
         }
         true
+    }
+
+    pub(crate) fn delete(&mut self, key: &[u8]) -> bool {
+        match self.binary_search(key) {
+            Ok(idx) => self.delete_at(idx),
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn compact(&mut self) {
