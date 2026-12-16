@@ -36,7 +36,8 @@ pub(crate) struct PageHeader {
     pub(crate) free_start: u16,        // 2 bytes
     pub(crate) free_end: u16,          // 2 bytes
     pub(crate) page_type: u8,          // 1 byte
-    _reserved: [u8; 3],                // 3 bytes
+    _reserved: u8,                     // 1 bytes
+    pub(crate) live_bytes: u16,        // 2 bytes
 }
 
 unsafe impl Pod for PageHeader {}
@@ -62,7 +63,8 @@ impl PageHeader {
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: page_size as u16,
-            _reserved: [0u8; 3],
+            _reserved: 0,
+            live_bytes: 0,
         }
     }
 

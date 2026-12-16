@@ -186,7 +186,13 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
         header.slot_count as usize - header.tombstone_count as usize
     }
 
+    #[inline(always)]
     pub(crate) fn live_bytes(&self) -> usize {
+        debug_assert_eq!(self.header().live_bytes as usize, self.scan_live_bytes());
+        self.header().live_bytes as usize
+    }
+
+    pub(crate) fn scan_live_bytes(&self) -> usize {
         self.slots()
             .iter()
             .filter(|s| !s.is_tombstone())
@@ -252,12 +258,26 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
     }
 
     #[inline(always)]
+    fn adjust_live(&mut self, add: usize, sub: usize) {
+        let h = self.header_mut();
+        let v = h.live_bytes as usize + add;
+        debug_assert!(v >= sub && v - sub <= Self::USABLE);
+        h.live_bytes = (v - sub) as u16;
+    }
+
+    pub(crate) fn recompute_live_bytes(&mut self) {
+        let v = self.scan_live_bytes();
+        self.header_mut().live_bytes = v as u16;
+    }
+
+    #[inline(always)]
     fn reset(&mut self) {
         let h = self.header_mut();
         h.slot_count = 0;
         h.tombstone_count = 0;
         h.free_start = PAGE_HEADER_SIZE as u16;
         h.free_end = CAPACITY as u16;
+        h.live_bytes = 0;
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
@@ -271,6 +291,14 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
             Ok(mut idx) => {
                 let old = *self.read_slot(idx);
                 let was_tombstone = old.is_tombstone();
+
+                let (add, sub) = if was_tombstone {
+                    (SLOT_SIZE + key.len() + val.len(), 0)
+                } else {
+                    (val.len(), old.val_len as usize)
+                };
+
+                self.adjust_live(add, sub);
 
                 if val.len() <= old.val_len as usize {
                     let start = old.offset as usize + old.key_len as usize;
@@ -316,12 +344,10 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                 let needed = SLOT_SIZE + payload_len;
 
                 if self.free_space() < needed {
-                    self.compact();
-
-                    if self.free_space() < needed {
+                    if Self::USABLE - self.live_bytes() < needed {
                         return Err(PageError::PageFull);
                     }
-
+                    self.compact();
                     idx = self
                         .binary_search(key)
                         .expect_err("key must still be absent");
@@ -351,6 +377,7 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                         _reserved: 0,
                     },
                 );
+                self.adjust_live(needed, 0);
                 Ok(())
             }
         }
@@ -377,21 +404,26 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
         if slot.is_tombstone() {
             return false;
         }
-
+        let freed = SLOT_SIZE + slot.payload_len();
         slot.mark_tombstone();
+        self.adjust_live(0, freed);
 
         let header = self.header_mut();
         header.tombstone_count += 1;
-
         if header.tombstone_count == header.slot_count {
             self.reset();
         }
-
         true
     }
 
     pub(crate) fn compact(&mut self) {
         const { assert!(CAPACITY <= u16::MAX as usize) };
+
+        let used = (self.header().free_start as usize - PAGE_HEADER_SIZE)
+            + (CAPACITY - self.header().free_end as usize);
+        if used == self.live_bytes() {
+            return;
+        }
 
         let mut scratch = RawPage::<CAPACITY>::new();
         let mut write_end = CAPACITY;
