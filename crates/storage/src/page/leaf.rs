@@ -239,6 +239,41 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CA
 
         Some(self.val_at(idx))
     }
+
+    pub(crate) fn split_slot_for_balance(&self) -> (usize, usize) {
+        let slots = self.slots();
+        let first = slots
+            .iter()
+            .position(|s| !s.is_tombstone())
+            .expect("page has live entries");
+        let last = slots
+            .iter()
+            .rposition(|s| !s.is_tombstone())
+            .expect("page has live entries");
+        debug_assert!(first < last);
+
+        let total = self.live_bytes();
+        let (mut acc, mut best) = (0usize, usize::MAX);
+        let (mut at, mut at_bytes) = (last, 0usize);
+
+        for (i, s) in slots[..last].iter().enumerate() {
+            if !s.is_tombstone() {
+                acc += SLOT_SIZE + s.payload_len();
+            }
+            if i < first {
+                continue;
+            }
+            let worst = acc.max(total - acc);
+            if worst < best {
+                best = worst;
+                at = i + 1;
+                at_bytes = acc;
+            } else if acc * 2 >= total {
+                break;
+            }
+        }
+        (at, at_bytes)
+    }
 }
 
 impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CAPACITY> {
@@ -310,6 +345,34 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
         );
         self.adjust_live(needed, 0);
         Ok(())
+    }
+
+    pub(crate) fn split_off<Q>(&mut self, at: usize, right: &mut LeafPage<Q, CAPACITY>)
+    where
+        Q: DerefMut<Target = RawPage<CAPACITY>>,
+    {
+        debug_assert_eq!(right.slot_count(), 0);
+        let n = self.slot_count();
+        debug_assert!(at <= n);
+
+        let (mut moved_tombs, mut moved_live) = (0usize, 0usize);
+        for i in at..n {
+            let slot = *self.read_slot(i);
+            if slot.is_tombstone() {
+                moved_tombs += 1;
+                continue;
+            }
+            moved_live += SLOT_SIZE + slot.payload_len();
+            right
+                .append(self.key_at(i), self.val_at(i))
+                .expect("half a page always fits in an empty page");
+        }
+
+        let h = self.header_mut();
+        h.slot_count = at as u16;
+        h.tombstone_count -= moved_tombs as u16;
+        h.free_start = (PAGE_HEADER_SIZE + at * SLOT_SIZE) as u16;
+        h.live_bytes -= moved_live as u16;
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {

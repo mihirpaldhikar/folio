@@ -283,6 +283,92 @@ impl BTree {
         key: &[u8],
         val: &[u8],
     ) -> Result<(StackKey, PageId), PageError> {
+        struct Plan {
+            at: usize,
+            new_to_right: bool,
+            append: bool,
+        }
+
+        let plan: Option<Plan> = {
+            let left = LeafPage::open(self.pool.get(left_id))?;
+            let n = left.slot_count();
+
+            if n > 0 && left.header().next_page == NULL_PAGE_ID && left.key_at(n - 1) < key {
+                Some(Plan {
+                    at: n,
+                    new_to_right: true,
+                    append: true,
+                })
+            } else if left.live_slot_count() >= 2 {
+                let (at, left_bytes) = left.split_slot_for_balance();
+
+                let right_first = (at..n)
+                    .find(|&i| !left.read_slot(i).is_tombstone())
+                    .expect("right half keeps a live entry");
+                let new_to_right = key >= left.key_at(right_first);
+
+                let total = left.live_bytes();
+                let dest = if new_to_right {
+                    total - left_bytes
+                } else {
+                    left_bytes
+                };
+                let fits = dest + SLOT_SIZE + key.len() + val.len() <= PAGE_SIZE - PAGE_HEADER_SIZE;
+
+                fits.then_some(Plan {
+                    at,
+                    new_to_right,
+                    append: false,
+                })
+            } else {
+                None
+            }
+        };
+
+        let Some(plan) = plan else {
+            return self.split_leaf_via_scratch(left_id, key, val);
+        };
+
+        let right_id = self.pool.alloc(PageType::Leaf);
+        let (separator_key, old_next) = {
+            let (left_raw, right_raw) = self.pool.get_two_mut(left_id, right_id);
+            let mut left = LeafPage::open(left_raw)?;
+            let old_next = left.header().next_page;
+
+            let mut right_header = PageHeader::with_page_size(PageType::Leaf, PAGE_SIZE);
+            right_header.previous_page = left_id;
+            right_header.next_page = old_next;
+            right_header.write(right_raw);
+            let mut right = LeafPage::open(right_raw)?;
+
+            left.split_off(plan.at, &mut right);
+            left.header_mut().next_page = right_id;
+
+            let inserted = if plan.append {
+                right.append(key, val)
+            } else if plan.new_to_right {
+                right.insert(key, val)
+            } else {
+                left.insert(key, val)
+            };
+            inserted.expect("destination half was checked to fit");
+
+            (StackKey::new(right.key_at(0))?, old_next)
+        };
+
+        if old_next != NULL_PAGE_ID {
+            PageHeader::read_mut(self.pool.get_mut(old_next))?.previous_page = right_id;
+        }
+
+        Ok((separator_key, right_id))
+    }
+
+    fn split_leaf_via_scratch(
+        &mut self,
+        left_id: PageId,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<(StackKey, PageId), PageError> {
         let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
         let mut scratch = {
             PageHeader::with_page_size(PageType::Leaf, SCRATCH_SIZE).write(&mut scratch_raw);
