@@ -280,6 +280,38 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
         h.live_bytes = 0;
     }
 
+    pub(crate) fn append(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
+        let needed = SLOT_SIZE + key.len() + val.len();
+        if self.free_space() < needed {
+            return Err(PageError::PageFull);
+        }
+        debug_assert!(
+            self.slot_count() == 0 || self.key_at(self.slot_count() - 1) < key,
+            "append requires strictly increasing keys"
+        );
+
+        let offset = self.push_payload(key, val);
+        let idx = self.slot_count();
+
+        let header = self.header_mut();
+        header.slot_count += 1;
+        header.free_start += SLOT_SIZE as u16;
+
+        self.write_slot(
+            idx,
+            LeafSlot {
+                key_head: LeafSlot::make_key_head(key),
+                offset: offset as u16,
+                key_len: key.len() as u16,
+                val_len: val.len() as u16,
+                flags: 0,
+                _reserved: 0,
+            },
+        );
+        self.adjust_live(needed, 0);
+        Ok(())
+    }
+
     pub(crate) fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
         if key.len() > Self::MAX_KEY_SIZE || val.len() > Self::MAX_INLINE_VAL_SIZE {
             return Err(PageError::EntryTooLarge);

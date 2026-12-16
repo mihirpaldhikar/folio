@@ -523,7 +523,7 @@ impl BTree {
                         if right.read_slot(i).is_tombstone() {
                             continue;
                         }
-                        left.insert(right.key_at(i), right.val_at(i))
+                        left.append(right.key_at(i), right.val_at(i))
                             .expect("live bytes were checked to fit");
                     }
                     let next = right.header().next_page;
