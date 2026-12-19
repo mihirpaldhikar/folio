@@ -24,7 +24,7 @@ use crate::page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage,
     SCRATCH_SIZE, SLOT_SIZE,
 };
-use crate::pool::BufferPool;
+use crate::pool::{BufferPool, BufferPoolError};
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref, RangeBounds};
 use std::range::RangeFull;
@@ -74,6 +74,14 @@ impl TryFrom<&[u8]> for StackKey {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum BTreeError {
+    #[error(transparent)]
+    Page(#[from] PageError),
+    #[error(transparent)]
+    BufferPool(#[from] BufferPoolError),
+}
+
 pub struct BTree {
     pool: BufferPool,
     root: PageId,
@@ -87,7 +95,7 @@ impl BTree {
         Self { pool, root }
     }
 
-    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, PageError> {
+    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, BTreeError> {
         let mut current = self.root;
 
         loop {
@@ -98,9 +106,9 @@ impl BTree {
         }
     }
 
-    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
+    pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), BTreeError> {
         if key.len() > MAX_KEY_SIZE || val.len() > MAX_INLINE_VAL_SIZE {
-            return Err(PageError::EntryTooLarge);
+            return Err(BTreeError::from(PageError::EntryTooLarge));
         }
 
         let mut path = [NULL_PAGE_ID; MAX_DEPTH];
@@ -109,7 +117,7 @@ impl BTree {
         let mut curr = self.root;
         loop {
             if depth >= MAX_DEPTH {
-                return Err(PageError::CorruptedPage);
+                return Err(BTreeError::from(PageError::CorruptedPage));
             }
             match Page::open(self.pool.get(curr))? {
                 Page::Internal(internal) => {
@@ -127,7 +135,7 @@ impl BTree {
             match leaf.insert(key, val) {
                 Ok(()) => return Ok(()),
                 Err(PageError::PageFull) => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(BTreeError::from(e)),
             }
         }
 
@@ -156,7 +164,7 @@ impl BTree {
                             carry =
                                 Some(self.split_internal(parent_id, &separator_key, right_id)?);
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(BTreeError::from(e)),
                     }
                 }
             }
@@ -165,7 +173,7 @@ impl BTree {
         Ok(())
     }
 
-    pub fn delete(&mut self, key: &[u8]) -> Result<bool, PageError> {
+    pub fn delete(&mut self, key: &[u8]) -> Result<bool, BTreeError> {
         if key.len() > MAX_KEY_SIZE {
             return Ok(false); // such a key cannot exist
         }
@@ -175,7 +183,7 @@ impl BTree {
         let mut curr = self.root;
         let slot_idx = loop {
             if depth >= MAX_DEPTH {
-                return Err(PageError::CorruptedPage);
+                return Err(BTreeError::from(PageError::CorruptedPage));
             }
             match Page::open(self.pool.get(curr))? {
                 Page::Internal(internal) => {
@@ -532,7 +540,7 @@ impl BTree {
 }
 
 impl BTree {
-    fn rebalance_up(&mut self, path: &[(PageId, usize)]) -> Result<(), PageError> {
+    fn rebalance_up(&mut self, path: &[(PageId, usize)]) -> Result<(), BTreeError> {
         let mut level = path.len();
         while level > 0 {
             level -= 1;
@@ -563,7 +571,7 @@ impl BTree {
         Ok(())
     }
 
-    fn try_merge_child(&mut self, parent_id: PageId, pos: usize) -> Result<bool, PageError> {
+    fn try_merge_child(&mut self, parent_id: PageId, pos: usize) -> Result<bool, BTreeError> {
         let slot_count = InternalPage::open(self.pool.get(parent_id))?.slot_count();
 
         let candidates = [pos.checked_sub(1), (pos < slot_count).then_some(pos)];
@@ -575,7 +583,7 @@ impl BTree {
         Ok(false)
     }
 
-    fn merge_pair(&mut self, parent_id: PageId, sep_idx: usize) -> Result<bool, PageError> {
+    fn merge_pair(&mut self, parent_id: PageId, sep_idx: usize) -> Result<bool, BTreeError> {
         let (left_id, right_id, sep) = {
             let parent = InternalPage::open(self.pool.get(parent_id))?;
             (
@@ -593,7 +601,7 @@ impl BTree {
             (Page::Internal(l), Page::Internal(r)) => {
                 l.used_bytes() + r.used_bytes() + SLOT_SIZE + sep.len() <= MERGE_LIMIT
             }
-            _ => return Err(PageError::CorruptedPage),
+            _ => return Err(BTreeError::from(PageError::CorruptedPage)),
         };
         if !fits {
             return Ok(false);

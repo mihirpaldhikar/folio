@@ -21,6 +21,20 @@
  */
 use crate::page::{NULL_PAGE_ID, PAGE_SIZE, PageError, PageHeader, PageId, PageType, RawPage};
 
+#[derive(Debug, thiserror::Error)]
+pub enum BufferPoolError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Page(#[from] PageError),
+    #[error("no free frames available")]
+    NoFreeFrames,
+    #[error("page {0} is out of bounds")]
+    PageOutOfBounds(PageId),
+    #[error("page {0} is still pinned")]
+    PageStillPinned(PageId),
+}
+
 /// Buffer pool manages the pages and keeps track of the freelist.
 /// A freelist is a list of page ids which were freed that can be reused to store data.
 /// TODO: Make it work with Disk IO
@@ -94,7 +108,7 @@ impl BufferPool {
     }
 
     /// Frees the page and makes it available in freelist so that the page can be reused
-    pub fn free(&mut self, page_id: PageId) -> Result<(), PageError> {
+    pub fn free(&mut self, page_id: PageId) -> Result<(), BufferPoolError> {
         assert_ne!(page_id, NULL_PAGE_ID, "cannot free NULL_PAGE_ID");
 
         let page = self.get_mut(page_id);
