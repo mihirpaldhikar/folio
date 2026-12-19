@@ -20,14 +20,18 @@
  * SOFTWARE.
  */
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::time::Duration;
-use storage::{BTree, BufferPool};
 
-fn new_tree() -> BTree<Box<BufferPool>> {
-    let pool = Box::new(BufferPool::new());
-    BTree::open(pool, 1)
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use storage::{DataStore, TreeKind};
+
+const TREE: &str = "bench";
+
+fn new_store() -> DataStore {
+    let mut store = DataStore::new();
+    store.create_tree(TREE, TreeKind::Table).unwrap();
+    store
 }
 
 fn make_keys(n: usize, distinct_heads: bool) -> Vec<[u8; 8]> {
@@ -54,13 +58,12 @@ fn shuffle_keys(keys: &[[u8; 8]]) -> Vec<[u8; 8]> {
     out
 }
 
-fn build_tree(keys: &[[u8; 8]]) -> BTree<Box<BufferPool>> {
-    let mut btree = new_tree();
-
+fn build_store(keys: &[[u8; 8]]) -> DataStore {
+    let mut store = new_store();
     for k in keys {
-        btree.insert(k, k).unwrap();
+        store.insert(TREE, k, k).unwrap();
     }
-    btree
+    store
 }
 
 fn bench_get(c: &mut Criterion) {
@@ -69,7 +72,7 @@ fn bench_get(c: &mut Criterion) {
     for n in [20_000usize, 100_000] {
         for distinct_heads in [true, false] {
             let keys = make_keys(n, distinct_heads);
-            let btree = build_tree(&keys);
+            let store = build_store(&keys);
             let hit_queries = shuffle_keys(&keys);
             let miss_queries: Vec<[u8; 8]> = hit_queries
                 .iter()
@@ -92,7 +95,7 @@ fn bench_get(c: &mut Criterion) {
                 b.iter(|| {
                     let k = &hit_queries[idx % hit_queries.len()];
                     idx = idx.wrapping_add(1);
-                    black_box(btree.get(black_box(k)).unwrap());
+                    black_box(store.get(black_box(TREE), black_box(k)).unwrap());
                 });
             });
 
@@ -101,7 +104,7 @@ fn bench_get(c: &mut Criterion) {
                 b.iter(|| {
                     let k = &miss_queries[idx % miss_queries.len()];
                     idx = idx.wrapping_add(1);
-                    black_box(btree.get(black_box(k)).unwrap());
+                    black_box(store.get(black_box(TREE), black_box(k)).unwrap());
                 });
             });
         }
@@ -121,12 +124,12 @@ fn bench_insert(c: &mut Criterion) {
 
     group.bench_function("sequential_20k", |b| {
         b.iter_batched(
-            new_tree,
-            |mut btree| {
+            new_store,
+            |mut store| {
                 for k in &seq_keys {
-                    btree.insert(black_box(k), black_box(k)).unwrap();
+                    store.insert(TREE, black_box(k), black_box(k)).unwrap();
                 }
-                black_box(btree);
+                black_box(store);
             },
             BatchSize::LargeInput,
         );
@@ -134,12 +137,12 @@ fn bench_insert(c: &mut Criterion) {
 
     group.bench_function("hashed_20k", |b| {
         b.iter_batched(
-            new_tree,
-            |mut btree| {
+            new_store,
+            |mut store| {
                 for k in &rand_keys {
-                    btree.insert(black_box(k), black_box(k)).unwrap();
+                    store.insert(TREE, black_box(k), black_box(k)).unwrap();
                 }
-                black_box(btree);
+                black_box(store);
             },
             BatchSize::LargeInput,
         );
@@ -152,7 +155,7 @@ fn bench_scan(c: &mut Criterion) {
     let mut group = c.benchmark_group("btree_scan");
     let n = 20_000usize;
     let keys = make_keys(n, true);
-    let btree = build_tree(&keys);
+    let store = build_store(&keys);
 
     let mut sorted = keys.clone();
     sorted.sort();
@@ -161,7 +164,7 @@ fn bench_scan(c: &mut Criterion) {
     group.bench_function("full_iter_20k", |b| {
         b.iter(|| {
             let mut count = 0usize;
-            for entry in &btree {
+            for entry in store.iter(TREE).unwrap() {
                 let (k, v) = entry.unwrap();
                 black_box((k, v));
                 count += 1;
@@ -176,8 +179,8 @@ fn bench_scan(c: &mut Criterion) {
     group.bench_function("range_scan_100", |b| {
         b.iter(|| {
             let mut count = 0usize;
-            for entry in btree
-                .scan(black_box(start.as_slice())..black_box(end.as_slice()))
+            for entry in store
+                .scan(TREE, black_box(start.as_slice())..black_box(end.as_slice()))
                 .unwrap()
             {
                 let (k, v) = entry.unwrap();
@@ -200,12 +203,12 @@ fn bench_delete(c: &mut Criterion) {
     group.throughput(Throughput::Elements(n as u64));
     group.bench_function("random_delete_20k", |b| {
         b.iter_batched(
-            || build_tree(&keys),
-            |mut btree| {
+            || build_store(&keys),
+            |mut store| {
                 for k in &del_order {
-                    black_box(btree.delete(black_box(k)).unwrap());
+                    black_box(store.delete(TREE, black_box(k)).unwrap());
                 }
-                black_box(btree);
+                black_box(store);
             },
             BatchSize::LargeInput,
         );

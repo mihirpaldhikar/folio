@@ -108,20 +108,15 @@ impl<P> BTree<P> {
     }
 }
 
-impl<P: Deref<Target = BufferPool>> BTree<P> {
-    #[inline]
-    pub fn root(&self) -> PageId {
-        match self.location {
-            RootLocation::Catalog => self.pool.catalog_root(),
-            RootLocation::Tree(r) => r,
-        }
-    }
-
-    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, BTreeError> {
-        let mut current = self.root();
-
+impl<'a> BTree<&'a BufferPool> {
+    pub(crate) fn get_in(
+        pool: &'a BufferPool,
+        root: PageId,
+        key: &[u8],
+    ) -> Result<Option<&'a [u8]>, BTreeError> {
+        let mut current = root;
         loop {
-            match Page::open(self.pool.get(current))? {
+            match Page::open(pool.get(current))? {
                 Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Leaf(leaf) => return Ok(leaf.into_val(key)),
                 Page::Internal(internal) => current = internal.lookup_child(key),
@@ -129,15 +124,18 @@ impl<P: Deref<Target = BufferPool>> BTree<P> {
         }
     }
 
-    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, BTreeError>
+    pub(crate) fn scan_in<K, R>(
+        pool: &'a BufferPool,
+        root: PageId,
+        range: R,
+    ) -> Result<BTreeIter<'a, K, R>, BTreeError>
     where
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
     {
-        let root = self.root();
         if root == NULL_PAGE_ID {
             return Ok(BTreeIter {
-                pool: &*self.pool,
+                pool,
                 leaf: None,
                 slot_idx: 0,
                 hops: 0,
@@ -157,7 +155,7 @@ impl<P: Deref<Target = BufferPool>> BTree<P> {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
             }
 
-            match Page::open(self.pool.get(curr))? {
+            match Page::open(pool.get(curr))? {
                 Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Internal(internal) => {
                     curr = match range.start_bound() {
@@ -184,7 +182,7 @@ impl<P: Deref<Target = BufferPool>> BTree<P> {
         };
 
         Ok(BTreeIter {
-            pool: &*self.pool,
+            pool,
             leaf: Some(leaf),
             slot_idx,
             hops: 0,
@@ -193,6 +191,28 @@ impl<P: Deref<Target = BufferPool>> BTree<P> {
             err: None,
             _marker: PhantomData,
         })
+    }
+}
+
+impl<P: Deref<Target = BufferPool>> BTree<P> {
+    #[inline]
+    pub fn root(&self) -> PageId {
+        match self.location {
+            RootLocation::Catalog => self.pool.catalog_root(),
+            RootLocation::Tree(r) => r,
+        }
+    }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, BTreeError> {
+        BTree::<&BufferPool>::get_in(&*self.pool, self.root(), key)
+    }
+
+    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, BTreeError>
+    where
+        K: AsRef<[u8]> + ?Sized,
+        R: RangeBounds<K>,
+    {
+        BTree::<&BufferPool>::scan_in(&*self.pool, self.root(), range)
     }
 
     pub fn iter(&self) -> BTreeIter<'_, [u8], RangeFull> {
