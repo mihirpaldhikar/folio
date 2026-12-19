@@ -24,6 +24,8 @@ use crate::page::{MAX_KEY_SIZE, META_PAGE_ID, MetaData, PageError, PageId, PageT
 use crate::pod::Pod;
 use crate::{BTree, BTreeIter, BufferError, BufferPool};
 use hashbrown::{HashMap, HashSet};
+use rustc_hash::FxHasher;
+use std::hash::BuildHasherDefault;
 use std::ops::{RangeBounds, RangeFull};
 
 const MAX_TREE_NAME: usize = 255;
@@ -118,14 +120,14 @@ fn validate_tree_name(name: &str) -> Result<(), DataStoreError> {
 
 pub struct DataStore {
     pool: BufferPool,
-    trees: HashMap<String, TreeInfo>,
+    trees: HashMap<String, TreeInfo, BuildHasherDefault<FxHasher>>,
 }
 
 impl DataStore {
     pub fn new() -> Self {
         Self {
             pool: BufferPool::new(),
-            trees: HashMap::with_capacity(10),
+            trees: HashMap::with_capacity_and_hasher(10, BuildHasherDefault::default()),
         }
     }
 
@@ -135,7 +137,7 @@ impl DataStore {
 
     pub(crate) fn from_pool(pool: BufferPool) -> Result<Self, DataStoreError> {
         let meta = *pool.metadata();
-        let mut trees = HashMap::new();
+        let mut trees = HashMap::with_hasher(BuildHasherDefault::default());
         let mut ids = HashSet::new();
 
         for entry in &BTree::catalog(&pool) {
