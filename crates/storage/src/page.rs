@@ -80,7 +80,7 @@ const _: () = {
 
 /// RawPage holds the actual page bytes. It doesn't know what those bytes represent.
 #[derive(Debug, Copy, Clone)]
-#[repr(align(64))]
+#[repr(C, align(4096))]
 pub struct RawPage<const CAPACITY: usize = PAGE_SIZE>([u8; CAPACITY]);
 
 impl<const CAPACITY: usize> Deref for RawPage<CAPACITY> {
