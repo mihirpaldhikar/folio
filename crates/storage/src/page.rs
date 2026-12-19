@@ -22,11 +22,13 @@
 mod header;
 mod internal;
 mod leaf;
+mod meta;
 
 use crate::pod::Pod;
 pub(crate) use header::PageHeader;
 pub(crate) use internal::InternalPage;
 pub(crate) use leaf::LeafPage;
+pub(crate) use meta::{MetaData, MetaPage};
 use std::ops::{Deref, DerefMut};
 
 pub const PAGE_SIZE: usize = 4096;
@@ -39,15 +41,17 @@ pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
 pub const PAGE_HEADER_SIZE: usize = 40;
 
 /// Represents the version of the page. Breaking changes must bump the version.
-pub const PAGE_VERSION: usize = 1;
+pub const FILE_VERSION: u32 = 1;
 
-pub const PAGE_MAGIC: [u8; 4] = *b"FLPG";
+pub const FILE_MAGIC: [u8; 8] = *b"FOLIO_DB";
 
 /// Represents a pointer to the page.
 pub type PageId = u64;
 
 /// Represents the NULL page.
-pub const NULL_PAGE_ID: u64 = u64::MAX;
+pub const NULL_PAGE_ID: PageId = PageId::MAX;
+
+pub(crate) const META_PAGE_ID: PageId = 0;
 
 /// Represents the size of the slot entry in a slotted page.
 pub const SLOT_SIZE: usize = 16;
@@ -61,6 +65,10 @@ pub(crate) const MERGE_LIMIT: usize = USABLE * 3 / 4;
 
 const CHECKSUM_START: usize = std::mem::offset_of!(PageHeader, checksum);
 const CHECKSUM_END: usize = CHECKSUM_START + size_of::<u32>();
+
+pub(crate) const METADATA_SIZE: usize = 64;
+pub(crate) const METADATA_START: usize = PAGE_HEADER_SIZE;
+pub(crate) const METADATA_END: usize = METADATA_START + METADATA_SIZE;
 
 const _: () = {
     assert!(
@@ -133,6 +141,8 @@ pub enum PageType {
     Leaf = 1,
     /// Free page is a page that is available for reuse.
     Free = 2,
+    /// Meta page holds the metadata
+    Meta = 3,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -141,16 +151,18 @@ pub enum PageError {
     CorruptedHeader,
     #[error("page appears to corrupted")]
     CorruptedPage,
-    #[error("page has invalid magic number")]
-    InvalidPageMagic,
+    #[error("file has invalid magic number")]
+    BadMagic,
     #[error("page has invalid page type")]
     InvalidPageType,
-    #[error("required page version is {required}, but received {received}")]
-    VersionMismatch { required: usize, received: usize },
+    #[error("required file version is {required}, but received {received}")]
+    UnsupportedVersion { required: u32, received: u32 },
     #[error("no space left in the page")]
     PageFull,
     #[error("entry too large")]
     EntryTooLarge,
+    #[error("required page size is {required}, but received {received}")]
+    PageSizeMismatch { required: usize, received: usize },
 }
 
 impl From<PageType> for u8 {
@@ -167,6 +179,7 @@ impl TryFrom<u8> for PageType {
             0 => Ok(PageType::Internal),
             1 => Ok(PageType::Leaf),
             2 => Ok(PageType::Free),
+            3 => Ok(PageType::Meta),
             _ => Err(PageError::InvalidPageType),
         }
     }
@@ -175,6 +188,7 @@ impl TryFrom<u8> for PageType {
 pub(crate) enum Page<P> {
     Leaf(LeafPage<P>),
     Internal(InternalPage<P>),
+    Meta(MetaPage<P>),
 }
 
 impl<P: Deref<Target = RawPage>> Page<P> {
@@ -183,6 +197,7 @@ impl<P: Deref<Target = RawPage>> Page<P> {
         match header.page_type() {
             PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
             PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
+            PageType::Meta => Ok(Page::Meta(MetaPage(raw))),
             PageType::Free => Err(PageError::InvalidPageType),
         }
     }
@@ -192,14 +207,21 @@ impl<P> Page<P> {
     pub(crate) fn into_leaf(self) -> Result<LeafPage<P>, PageError> {
         match self {
             Page::Leaf(leaf) => Ok(leaf),
-            Page::Internal(_) => Err(PageError::InvalidPageType),
+            Page::Internal(_) | Page::Meta(_) => Err(PageError::InvalidPageType),
         }
     }
 
     pub(crate) fn into_internal(self) -> Result<InternalPage<P>, PageError> {
         match self {
             Page::Internal(internal) => Ok(internal),
-            Page::Leaf(_) => Err(PageError::InvalidPageType),
+            Page::Leaf(_) | Page::Meta(_) => Err(PageError::InvalidPageType),
+        }
+    }
+
+    pub(crate) fn into_meta(self) -> Result<MetaPage<P>, PageError> {
+        match self {
+            Page::Meta(meta) => Ok(meta),
+            Page::Leaf(_) | Page::Internal(_) => Err(PageError::InvalidPageType),
         }
     }
 }

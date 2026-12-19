@@ -100,6 +100,7 @@ impl BTree {
 
         loop {
             match Page::open(self.pool.get(current))? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Leaf(leaf) => return Ok(leaf.into_val(key)),
                 Page::Internal(internal) => current = internal.lookup_child(key),
             }
@@ -120,6 +121,7 @@ impl BTree {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
             }
             match Page::open(self.pool.get(curr))? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Internal(internal) => {
                     path[depth] = curr;
                     depth += 1;
@@ -186,6 +188,7 @@ impl BTree {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
             }
             match Page::open(self.pool.get(curr))? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Internal(internal) => {
                     let pos = internal.child_pos(key);
                     path[depth] = (curr, pos);
@@ -243,6 +246,7 @@ impl BTree {
             }
 
             match Page::open(self.pool.get(curr))? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Internal(internal) => {
                     curr = match range.start_bound() {
                         Bound::Included(k) | Bound::Excluded(k) => {
@@ -610,6 +614,7 @@ impl BTree {
         let leaf_next = {
             let (left_raw, right_raw) = self.pool.get_two_mut(left_id, right_id);
             match Page::open(left_raw)? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Leaf(mut left) => {
                     let right = LeafPage::open(right_raw)?;
                     left.compact();
