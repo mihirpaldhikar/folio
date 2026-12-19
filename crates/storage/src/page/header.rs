@@ -28,15 +28,15 @@ use crate::pod::Pod;
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct PageHeader {
     pub(crate) checksum: u32,          // 4 bytes
-    pub(crate) next_page: PageId,      // 4 bytes
-    pub(crate) previous_page: PageId,  // 4 bytes
-    pub(crate) leftmost_child: PageId, // 4 bytes
     pub(crate) slot_count: u16,        // 2 bytes
     pub(crate) tombstone_count: u16,   // 2 bytes
+    pub(crate) next_page: PageId,      // 8 bytes
+    pub(crate) previous_page: PageId,  // 8 bytes
+    pub(crate) leftmost_child: PageId, // 8 bytes
     pub(crate) free_start: u16,        // 2 bytes
     pub(crate) free_end: u16,          // 2 bytes
     pub(crate) page_type: u8,          // 1 byte
-    _reserved: u8,                     // 1 bytes
+    _reserved: u8,                     // 1 byte
     pub(crate) live_bytes: u16,        // 2 bytes
 }
 
@@ -44,7 +44,7 @@ unsafe impl Pod for PageHeader {}
 
 const _: () = {
     assert!(size_of::<PageHeader>() == PAGE_HEADER_SIZE);
-    assert!(align_of::<PageHeader>() == 4);
+    assert!(align_of::<PageHeader>() == 8);
 };
 
 impl PageHeader {
@@ -75,14 +75,20 @@ impl PageHeader {
     }
 
     #[inline]
+    fn validate<const CAPACITY: usize>(header: &Self) -> Result<(), PageError> {
+        PageType::try_from(header.page_type)?;
+        let (start, end) = (header.free_start as usize, header.free_end as usize);
+        if start < PAGE_HEADER_SIZE || start > end || end > CAPACITY {
+            return Err(PageError::CorruptedHeader);
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub(crate) fn read<const CAPACITY: usize>(buf: &RawPage<CAPACITY>) -> Result<&Self, PageError> {
         let header = Self::from_bytes::<Self>(&buf[..PAGE_HEADER_SIZE]);
 
-        PageType::try_from(header.page_type)?;
-
-        if header.free_start >= header.free_end {
-            return Err(PageError::CorruptedHeader);
-        }
+        PageHeader::validate::<CAPACITY>(header)?;
 
         Ok(header)
     }
@@ -93,7 +99,7 @@ impl PageHeader {
     ) -> Result<&mut Self, PageError> {
         let header = Self::from_bytes_mut::<Self>(&mut buf[..PAGE_HEADER_SIZE]);
 
-        PageType::try_from(header.page_type)?;
+        PageHeader::validate::<CAPACITY>(header)?;
 
         Ok(header)
     }

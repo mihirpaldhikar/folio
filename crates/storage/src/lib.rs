@@ -27,19 +27,44 @@ mod pool;
 
 pub use btree::{BTree, BTreeIter};
 
+pub trait KeyPrefix: Copy + Ord {
+    fn from_key(key: &[u8]) -> Self;
+}
+
+impl KeyPrefix for u32 {
+    #[inline(always)]
+    fn from_key(key: &[u8]) -> Self {
+        let mut buf = [0u8; 4];
+        let n = key.len().min(4);
+        buf[..n].copy_from_slice(&key[..n]);
+        u32::from_be_bytes(buf)
+    }
+}
+
+impl KeyPrefix for u64 {
+    #[inline(always)]
+    fn from_key(key: &[u8]) -> Self {
+        let mut buf = [0u8; 8];
+        let n = key.len().min(8);
+        buf[..n].copy_from_slice(&key[..n]);
+        u64::from_be_bytes(buf)
+    }
+}
+
 pub trait HasKeyHead {
-    fn key_head(&self) -> u32;
+    type Head: KeyPrefix;
+
+    fn key_head(&self) -> Self::Head;
     fn key_range(&self) -> std::ops::Range<usize>;
 
     #[inline(always)]
-    fn make_key_head(key: &[u8]) -> u32 {
-        assert!(key.len() >= 4, "key len must be >= 4");
-        u32::from_be_bytes([key[0], key[1], key[2], key[3]])
+    fn make_key_head(key: &[u8]) -> Self::Head {
+        Self::Head::from_key(key)
     }
 }
 
 #[inline]
-fn branchless_lower_bound_head<S: HasKeyHead>(slots: &[S], target_head: u32) -> usize {
+fn branchless_lower_bound_head<S: HasKeyHead>(slots: &[S], target_head: S::Head) -> usize {
     if slots.is_empty() {
         return 0;
     }

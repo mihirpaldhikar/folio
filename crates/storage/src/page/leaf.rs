@@ -29,7 +29,7 @@ use std::ops::{Deref, DerefMut};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct LeafSlot {
-    key_head: u32, // 4 bytes
+    key_head: u64, // 8 bytes
     offset: u16,   // 2 bytes
     key_len: u16,  // 2 bytes
     val_len: u16,  // 2 bytes
@@ -39,14 +39,16 @@ pub(crate) struct LeafSlot {
 
 const _: () = {
     assert!(size_of::<LeafSlot>() == SLOT_SIZE);
-    assert!(align_of::<LeafSlot>() == 4);
+    assert!(align_of::<LeafSlot>() == 8);
 };
 
 unsafe impl Pod for LeafSlot {}
 
 impl HasKeyHead for LeafSlot {
+    type Head = u64;
+
     #[inline(always)]
-    fn key_head(&self) -> u32 {
+    fn key_head(&self) -> u64 {
         self.key_head
     }
     #[inline(always)]

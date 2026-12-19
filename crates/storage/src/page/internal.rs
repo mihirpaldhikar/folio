@@ -29,20 +29,22 @@ use std::ops::{Deref, DerefMut};
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct InternalSlot {
-    offset: u16,   // 2bytes
-    key_len: u16,  // 2bytes
-    child: PageId, // 4bytes
-    key_head: u32, // 4bytes
+    offset: u16,   // 2 bytes
+    key_len: u16,  // 2 bytes
+    key_head: u32, // 4 bytes
+    child: PageId, // 8 bytes
 }
 
 const _: () = {
     assert!(size_of::<InternalSlot>() == SLOT_SIZE);
-    assert!(align_of::<InternalSlot>() == 4);
+    assert!(align_of::<InternalSlot>() == 8);
 };
 
 unsafe impl Pod for InternalSlot {}
 
 impl HasKeyHead for InternalSlot {
+    type Head = u32;
+
     #[inline(always)]
     fn key_head(&self) -> u32 {
         self.key_head

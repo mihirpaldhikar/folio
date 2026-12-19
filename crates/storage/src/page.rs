@@ -36,7 +36,7 @@ pub const PAGE_SIZE: usize = 4096;
 pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
 
 /// Represents the size occupied by the page header in the page.
-pub const PAGE_HEADER_SIZE: usize = 28;
+pub const PAGE_HEADER_SIZE: usize = 40;
 
 /// Represents the version of the page. Breaking changes must bump the version.
 pub const PAGE_VERSION: usize = 1;
@@ -44,13 +44,13 @@ pub const PAGE_VERSION: usize = 1;
 pub const PAGE_MAGIC: [u8; 4] = *b"FLPG";
 
 /// Represents a pointer to the page.
-pub type PageId = u32;
+pub type PageId = u64;
 
 /// Represents the NULL page.
-pub const NULL_PAGE_ID: u32 = u32::MAX;
+pub const NULL_PAGE_ID: u64 = u64::MAX;
 
 /// Represents the size of the slot entry in a slotted page.
-pub const SLOT_SIZE: usize = 12;
+pub const SLOT_SIZE: usize = 16;
 
 pub(crate) const MAX_KEY_SIZE: usize = LeafPage::<&'static RawPage, PAGE_SIZE>::MAX_KEY_SIZE;
 pub(crate) const MAX_INLINE_VAL_SIZE: usize =
