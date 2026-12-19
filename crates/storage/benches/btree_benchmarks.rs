@@ -20,9 +20,9 @@
  * SOFTWARE.
  */
 
-use std::hint::black_box;
-
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use std::hint::black_box;
+use std::time::Duration;
 use storage::BTree;
 
 fn make_keys(n: usize, distinct_heads: bool) -> Vec<[u8; 8]> {
@@ -108,6 +108,7 @@ fn bench_insert(c: &mut Criterion) {
     let mut group = c.benchmark_group("btree_insert");
     let n = 20_000usize;
     group.throughput(Throughput::Elements(n as u64));
+    group.measurement_time(Duration::from_secs(9));
 
     let seq_keys = make_keys(n, false);
     let rand_keys = make_keys(n, true);
