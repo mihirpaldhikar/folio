@@ -108,7 +108,7 @@ impl BTree {
 
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), BTreeError> {
         if key.len() > MAX_KEY_SIZE || val.len() > MAX_INLINE_VAL_SIZE {
-            return Err(BTreeError::from(PageError::EntryTooLarge));
+            return Err(BTreeError::Page(PageError::EntryTooLarge));
         }
 
         let mut path = [NULL_PAGE_ID; MAX_DEPTH];
@@ -117,7 +117,7 @@ impl BTree {
         let mut curr = self.root;
         loop {
             if depth >= MAX_DEPTH {
-                return Err(BTreeError::from(PageError::CorruptedPage));
+                return Err(BTreeError::Page(PageError::CorruptedPage));
             }
             match Page::open(self.pool.get(curr))? {
                 Page::Internal(internal) => {
@@ -135,7 +135,7 @@ impl BTree {
             match leaf.insert(key, val) {
                 Ok(()) => return Ok(()),
                 Err(PageError::PageFull) => {}
-                Err(e) => return Err(BTreeError::from(e)),
+                Err(e) => return Err(BTreeError::Page(e)),
             }
         }
 
@@ -164,7 +164,7 @@ impl BTree {
                             carry =
                                 Some(self.split_internal(parent_id, &separator_key, right_id)?);
                         }
-                        Err(e) => return Err(BTreeError::from(e)),
+                        Err(e) => return Err(BTreeError::Page(e)),
                     }
                 }
             }
@@ -183,7 +183,7 @@ impl BTree {
         let mut curr = self.root;
         let slot_idx = loop {
             if depth >= MAX_DEPTH {
-                return Err(BTreeError::from(PageError::CorruptedPage));
+                return Err(BTreeError::Page(PageError::CorruptedPage));
             }
             match Page::open(self.pool.get(curr))? {
                 Page::Internal(internal) => {
@@ -212,7 +212,7 @@ impl BTree {
         Ok(true)
     }
 
-    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, PageError>
+    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, BTreeError>
     where
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
@@ -236,10 +236,10 @@ impl BTree {
         let (leaf, slot_idx) = loop {
             depth += 1;
             if depth > MAX_DEPTH {
-                return Err(PageError::CorruptedPage);
+                return Err(BTreeError::Page(PageError::CorruptedPage));
             }
             if curr == NULL_PAGE_ID {
-                return Err(PageError::CorruptedPage);
+                return Err(BTreeError::Page(PageError::CorruptedPage));
             }
 
             match Page::open(self.pool.get(curr))? {
@@ -601,7 +601,7 @@ impl BTree {
             (Page::Internal(l), Page::Internal(r)) => {
                 l.used_bytes() + r.used_bytes() + SLOT_SIZE + sep.len() <= MERGE_LIMIT
             }
-            _ => return Err(BTreeError::from(PageError::CorruptedPage)),
+            _ => return Err(BTreeError::Page(PageError::CorruptedPage)),
         };
         if !fits {
             return Ok(false);
@@ -657,7 +657,7 @@ pub struct BTreeIter<'a, K: ?Sized, R> {
     slot_count: usize,
     hops: usize,
     range: R,
-    err: Option<PageError>,
+    err: Option<BTreeError>,
     _marker: PhantomData<fn(&K)>,
 }
 
@@ -666,7 +666,7 @@ where
     K: AsRef<[u8]> + ?Sized,
     R: RangeBounds<K>,
 {
-    type Item = Result<(&'a [u8], &'a [u8]), PageError>;
+    type Item = Result<(&'a [u8], &'a [u8]), BTreeError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(err) = self.err.take() {
@@ -685,14 +685,14 @@ where
                 if next != NULL_PAGE_ID {
                     self.hops += 1;
                     if self.hops > pool.page_count() {
-                        return Some(Err(PageError::CorruptedPage));
+                        return Some(Err(BTreeError::Page(PageError::CorruptedPage)));
                     }
                     match LeafPage::open(pool.get(next)) {
                         Ok(l) => {
                             self.slot_count = l.slot_count();
                             self.leaf = Some(l);
                         }
-                        Err(e) => return Some(Err(e)),
+                        Err(e) => return Some(Err(BTreeError::Page(e))),
                     }
                 }
                 continue;
@@ -722,7 +722,7 @@ where
 }
 
 impl<'a> IntoIterator for &'a BTree {
-    type Item = Result<(&'a [u8], &'a [u8]), PageError>;
+    type Item = Result<(&'a [u8], &'a [u8]), BTreeError>;
     type IntoIter = BTreeIter<'a, [u8], RangeFull>;
 
     fn into_iter(self) -> Self::IntoIter {
