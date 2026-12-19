@@ -24,7 +24,7 @@ use crate::page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage,
     SCRATCH_SIZE, SLOT_SIZE,
 };
-use crate::pool::{BufferPool, BufferPoolError};
+use crate::pool::{BufferError, BufferPool};
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref, RangeBounds};
 use std::range::RangeFull;
@@ -79,7 +79,7 @@ pub enum BTreeError {
     #[error(transparent)]
     Page(#[from] PageError),
     #[error(transparent)]
-    BufferPool(#[from] BufferPoolError),
+    BufferPool(#[from] BufferError),
 }
 
 pub struct BTree {

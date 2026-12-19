@@ -22,7 +22,7 @@
 use crate::page::{NULL_PAGE_ID, PAGE_SIZE, PageError, PageHeader, PageId, PageType, RawPage};
 
 #[derive(Debug, thiserror::Error)]
-pub enum BufferPoolError {
+pub enum BufferError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -108,7 +108,7 @@ impl BufferPool {
     }
 
     /// Frees the page and makes it available in freelist so that the page can be reused
-    pub fn free(&mut self, page_id: PageId) -> Result<(), BufferPoolError> {
+    pub fn free(&mut self, page_id: PageId) -> Result<(), BufferError> {
         assert_ne!(page_id, NULL_PAGE_ID, "cannot free NULL_PAGE_ID");
 
         let page = self.get_mut(page_id);
