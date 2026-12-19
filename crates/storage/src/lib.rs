@@ -26,6 +26,7 @@ mod pod;
 mod pool;
 
 pub use btree::{BTree, BTreeIter};
+pub use pool::{BufferError, BufferPool};
 
 pub trait KeyPrefix: Copy + Ord {
     fn from_key(key: &[u8]) -> Self;

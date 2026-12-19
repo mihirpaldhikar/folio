@@ -20,13 +20,13 @@
  * SOFTWARE.
  */
 use crate::page::{
-    InternalPage, LeafPage, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, MIN_FILL, NULL_PAGE_ID,
-    PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType, RawPage,
-    SCRATCH_SIZE, SLOT_SIZE,
+    InternalPage, LeafPage, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, META_PAGE_ID, MIN_FILL,
+    NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageType,
+    RawPage, SCRATCH_SIZE, SLOT_SIZE,
 };
 use crate::pool::{BufferError, BufferPool};
 use std::marker::PhantomData;
-use std::ops::{Bound, Deref, RangeBounds};
+use std::ops::{Bound, Deref, DerefMut, RangeBounds};
 use std::range::RangeFull;
 
 const MAX_DEPTH: usize = 32;
@@ -82,21 +82,43 @@ pub enum BTreeError {
     BufferPool(#[from] BufferError),
 }
 
-pub struct BTree {
-    pool: BufferPool,
-    root: PageId,
+pub(crate) enum RootLocation {
+    Catalog,
+    Tree(PageId),
 }
 
-impl BTree {
-    pub fn new() -> Self {
-        let mut pool = BufferPool::new();
-        let root = pool.alloc(PageType::Leaf);
+pub struct BTree<P> {
+    pool: P,
+    location: RootLocation,
+}
 
-        Self { pool, root }
+impl<P> BTree<P> {
+    pub fn catalog(pool: P) -> Self {
+        Self {
+            pool,
+            location: RootLocation::Catalog,
+        }
+    }
+
+    pub fn open(pool: P, root: PageId) -> Self {
+        Self {
+            pool,
+            location: RootLocation::Tree(root),
+        }
+    }
+}
+
+impl<P: Deref<Target = BufferPool>> BTree<P> {
+    #[inline]
+    pub fn root(&self) -> PageId {
+        match self.location {
+            RootLocation::Catalog => self.pool.catalog_root(),
+            RootLocation::Tree(r) => r,
+        }
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<&[u8]>, BTreeError> {
-        let mut current = self.root;
+        let mut current = self.root();
 
         loop {
             match Page::open(self.pool.get(current))? {
@@ -104,6 +126,104 @@ impl BTree {
                 Page::Leaf(leaf) => return Ok(leaf.into_val(key)),
                 Page::Internal(internal) => current = internal.lookup_child(key),
             }
+        }
+    }
+
+    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, BTreeError>
+    where
+        K: AsRef<[u8]> + ?Sized,
+        R: RangeBounds<K>,
+    {
+        let root = self.root();
+        if root == NULL_PAGE_ID {
+            return Ok(BTreeIter {
+                pool: &*self.pool,
+                leaf: None,
+                slot_idx: 0,
+                hops: 0,
+                slot_count: 0,
+                range,
+                err: None,
+                _marker: PhantomData,
+            });
+        }
+
+        let mut curr = root;
+        let mut depth = 0;
+
+        let (leaf, slot_idx) = loop {
+            depth += 1;
+            if depth > MAX_DEPTH || curr == NULL_PAGE_ID {
+                return Err(BTreeError::Page(PageError::CorruptedPage));
+            }
+
+            match Page::open(self.pool.get(curr))? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Internal(internal) => {
+                    curr = match range.start_bound() {
+                        Bound::Included(k) | Bound::Excluded(k) => {
+                            internal.lookup_child(k.as_ref())
+                        }
+                        Bound::Unbounded => internal.leftmost_child(),
+                    };
+                }
+                Page::Leaf(leaf) => {
+                    let slot_idx = match range.start_bound() {
+                        Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
+                            Ok(idx) | Err(idx) => idx,
+                        },
+                        Bound::Excluded(k) => match leaf.binary_search(k.as_ref()) {
+                            Ok(idx) => idx + 1,
+                            Err(idx) => idx,
+                        },
+                        Bound::Unbounded => 0,
+                    };
+                    break (leaf, slot_idx);
+                }
+            }
+        };
+
+        Ok(BTreeIter {
+            pool: &*self.pool,
+            leaf: Some(leaf),
+            slot_idx,
+            hops: 0,
+            slot_count: leaf.slot_count(),
+            range,
+            err: None,
+            _marker: PhantomData,
+        })
+    }
+
+    pub fn iter(&self) -> BTreeIter<'_, [u8], RangeFull> {
+        self.into_iter()
+    }
+
+    pub fn collect_pages(&self) -> Result<Vec<PageId>, BTreeError> {
+        let limit = self.pool.page_count();
+        let mut out = Vec::new();
+        let mut stack = vec![self.root()];
+        while let Some(id) = stack.pop() {
+            if id == META_PAGE_ID || id as usize >= limit || out.len() >= limit {
+                return Err(BTreeError::Page(PageError::CorruptedPage));
+            }
+            out.push(id);
+            if let Page::Internal(node) = Page::open(self.pool.get(id))? {
+                stack.push(node.leftmost_child());
+                for i in 0..node.slot_count() {
+                    stack.push(node.child_at(i));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<P: DerefMut<Target = BufferPool>> BTree<P> {
+    pub(crate) fn set_root(&mut self, root: PageId) {
+        match &mut self.location {
+            RootLocation::Catalog => self.pool.set_catalog_root(root),
+            RootLocation::Tree(r) => *r = root,
         }
     }
 
@@ -115,7 +235,7 @@ impl BTree {
         let mut path = [NULL_PAGE_ID; MAX_DEPTH];
         let mut depth = 0usize;
 
-        let mut curr = self.root;
+        let mut curr = self.root();
         loop {
             if depth >= MAX_DEPTH {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
@@ -125,7 +245,6 @@ impl BTree {
                 Page::Internal(internal) => {
                     path[depth] = curr;
                     depth += 1;
-
                     curr = internal.lookup_child(key);
                 }
                 Page::Leaf(_) => break,
@@ -150,13 +269,16 @@ impl BTree {
 
             match parent_id {
                 None => {
+                    let old_root = self.root();
                     let new_root = self.pool.alloc(PageType::Internal);
-                    let mut root_page = InternalPage::open(self.pool.get_mut(new_root))?;
-                    root_page.set_leftmost_child(self.root);
-                    root_page
-                        .insert(&separator_key, right_id)
-                        .expect("fresh root always fits one key");
-                    self.root = new_root;
+                    {
+                        let mut root_page = InternalPage::open(self.pool.get_mut(new_root))?;
+                        root_page.set_leftmost_child(old_root);
+                        root_page
+                            .insert(&separator_key, right_id)
+                            .expect("fresh root always fits one key");
+                    }
+                    self.set_root(new_root);
                 }
                 Some(parent_id) => {
                     let mut parent = InternalPage::open(self.pool.get_mut(parent_id))?;
@@ -182,7 +304,7 @@ impl BTree {
 
         let mut path = [(NULL_PAGE_ID, 0usize); MAX_DEPTH];
         let mut depth = 0usize;
-        let mut curr = self.root;
+        let mut curr = self.root();
         let slot_idx = loop {
             if depth >= MAX_DEPTH {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
@@ -215,80 +337,6 @@ impl BTree {
         Ok(true)
     }
 
-    pub fn scan<K, R>(&self, range: R) -> Result<BTreeIter<'_, K, R>, BTreeError>
-    where
-        K: AsRef<[u8]> + ?Sized,
-        R: RangeBounds<K>,
-    {
-        if self.root == NULL_PAGE_ID {
-            return Ok(BTreeIter {
-                pool: &self.pool,
-                leaf: None,
-                slot_idx: 0,
-                hops: 0,
-                slot_count: 0,
-                range,
-                err: None,
-                _marker: PhantomData,
-            });
-        }
-
-        let mut curr = self.root;
-        let mut depth = 0;
-
-        let (leaf, slot_idx) = loop {
-            depth += 1;
-            if depth > MAX_DEPTH {
-                return Err(BTreeError::Page(PageError::CorruptedPage));
-            }
-            if curr == NULL_PAGE_ID {
-                return Err(BTreeError::Page(PageError::CorruptedPage));
-            }
-
-            match Page::open(self.pool.get(curr))? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
-                Page::Internal(internal) => {
-                    curr = match range.start_bound() {
-                        Bound::Included(k) | Bound::Excluded(k) => {
-                            internal.lookup_child(k.as_ref())
-                        }
-                        Bound::Unbounded => internal.leftmost_child(),
-                    };
-                }
-                Page::Leaf(leaf) => {
-                    let slot_idx = match range.start_bound() {
-                        Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
-                            Ok(idx) | Err(idx) => idx,
-                        },
-                        Bound::Excluded(k) => match leaf.binary_search(k.as_ref()) {
-                            Ok(idx) => idx + 1,
-                            Err(idx) => idx,
-                        },
-                        Bound::Unbounded => 0,
-                    };
-                    break (leaf, slot_idx);
-                }
-            }
-        };
-
-        Ok(BTreeIter {
-            pool: &self.pool,
-            leaf: Some(leaf),
-            slot_idx,
-            hops: 0,
-            slot_count: leaf.slot_count(),
-            range,
-            err: None,
-            _marker: PhantomData,
-        })
-    }
-
-    pub fn iter(&self) -> BTreeIter<'_, [u8], RangeFull> {
-        self.into_iter()
-    }
-}
-
-impl BTree {
     fn split_leaf(
         &mut self,
         left_id: PageId,
@@ -541,9 +589,7 @@ impl BTree {
 
         Ok((promoted_key, right_id))
     }
-}
 
-impl BTree {
     fn rebalance_up(&mut self, path: &[(PageId, usize)]) -> Result<(), BTreeError> {
         let mut level = path.len();
         while level > 0 {
@@ -562,7 +608,7 @@ impl BTree {
             if level == 0 {
                 if slots == 0 {
                     let only = InternalPage::open(self.pool.get(parent_id))?.leftmost_child();
-                    self.root = only;
+                    self.set_root(only);
                     self.pool.free(parent_id)?;
                 }
                 return Ok(());
@@ -726,7 +772,7 @@ where
     }
 }
 
-impl<'a> IntoIterator for &'a BTree {
+impl<'a, P: Deref<Target = BufferPool>> IntoIterator for &'a BTree<P> {
     type Item = Result<(&'a [u8], &'a [u8]), BTreeError>;
     type IntoIter = BTreeIter<'a, [u8], RangeFull>;
 
@@ -734,7 +780,7 @@ impl<'a> IntoIterator for &'a BTree {
         match self.scan(..) {
             Ok(iter) => iter,
             Err(err) => BTreeIter {
-                pool: &self.pool,
+                pool: &*self.pool,
                 leaf: None,
                 slot_idx: 0,
                 hops: 0,
@@ -752,8 +798,11 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    fn init() -> (BTree, BTreeMap<Vec<u8>, Vec<u8>>) {
-        let mut btree = BTree::new();
+    fn init() -> (BTree<Box<BufferPool>>, BTreeMap<Vec<u8>, Vec<u8>>) {
+        let pool = Box::new(BufferPool::new());
+        let root = 1;
+
+        let mut btree = BTree::open(pool, root);
         let mut std_btree = BTreeMap::<Vec<u8>, Vec<u8>>::new();
 
         for i in 0usize..20_000 {

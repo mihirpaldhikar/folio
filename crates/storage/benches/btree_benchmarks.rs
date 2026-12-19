@@ -23,7 +23,12 @@
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::time::Duration;
-use storage::BTree;
+use storage::{BTree, BufferPool};
+
+fn new_tree() -> BTree<Box<BufferPool>> {
+    let pool = Box::new(BufferPool::new());
+    BTree::open(pool, 1)
+}
 
 fn make_keys(n: usize, distinct_heads: bool) -> Vec<[u8; 8]> {
     (0..n)
@@ -49,8 +54,9 @@ fn shuffle_keys(keys: &[[u8; 8]]) -> Vec<[u8; 8]> {
     out
 }
 
-fn build_tree(keys: &[[u8; 8]]) -> BTree {
-    let mut btree = BTree::new();
+fn build_tree(keys: &[[u8; 8]]) -> BTree<Box<BufferPool>> {
+    let mut btree = new_tree();
+
     for k in keys {
         btree.insert(k, k).unwrap();
     }
@@ -115,7 +121,7 @@ fn bench_insert(c: &mut Criterion) {
 
     group.bench_function("sequential_20k", |b| {
         b.iter_batched(
-            BTree::new,
+            new_tree,
             |mut btree| {
                 for k in &seq_keys {
                     btree.insert(black_box(k), black_box(k)).unwrap();
@@ -128,7 +134,7 @@ fn bench_insert(c: &mut Criterion) {
 
     group.bench_function("hashed_20k", |b| {
         b.iter_batched(
-            BTree::new,
+            new_tree,
             |mut btree| {
                 for k in &rand_keys {
                     btree.insert(black_box(k), black_box(k)).unwrap();
