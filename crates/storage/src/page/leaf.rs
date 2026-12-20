@@ -173,6 +173,16 @@ impl<'a> LeafPage<&'a RawPage> {
         let page: &'a RawPage = self.0;
         Some((&page[slot.key_range()], &page[slot.val_range()]))
     }
+
+    #[inline]
+    pub(crate) fn val_range_of(&self, key: &[u8]) -> Option<std::ops::Range<usize>> {
+        let idx = self.binary_search(key).ok()?;
+        let slot = *self.read_slot(idx);
+        if slot.is_tombstone() {
+            return None;
+        }
+        Some(slot.val_range())
+    }
 }
 
 impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CAPACITY> {

@@ -95,7 +95,7 @@ fn bench_get(c: &mut Criterion) {
                 b.iter(|| {
                     let k = &hit_queries[idx % hit_queries.len()];
                     idx = idx.wrapping_add(1);
-                    black_box(store.get(black_box(TREE), black_box(k)).unwrap());
+                    black_box(store.get_ref(black_box(TREE), black_box(k)).unwrap());
                 });
             });
 
@@ -104,7 +104,7 @@ fn bench_get(c: &mut Criterion) {
                 b.iter(|| {
                     let k = &miss_queries[idx % miss_queries.len()];
                     idx = idx.wrapping_add(1);
-                    black_box(store.get(black_box(TREE), black_box(k)).unwrap());
+                    black_box(store.get_ref(black_box(TREE), black_box(k)).unwrap());
                 });
             });
         }

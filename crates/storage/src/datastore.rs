@@ -22,6 +22,7 @@
 use crate::btree::BTreeError;
 use crate::page::{MAX_KEY_SIZE, META_PAGE_ID, MetaData, PageError, PageId, PageStore, PageType};
 use crate::pod::Pod;
+use crate::pool::ValueGuard;
 use crate::{BTree, BTreeIter, BufferError, BufferPool};
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxHasher;
@@ -159,6 +160,27 @@ impl<S: PageStore> DataStore<S> {
             .get(tree)
             .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
         Ok(BTree::get_in(&self.pool, info.root, key)?)
+    }
+
+    pub fn get_ref(
+        &self,
+        tree: &str,
+        key: &[u8],
+    ) -> Result<Option<ValueGuard<'_>>, DataStoreError> {
+        let info = self
+            .trees
+            .get(tree)
+            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
+        Ok(BTree::get_guard_in(&self.pool, info.root, key)?)
+    }
+
+    pub fn get_with<R>(
+        &self,
+        tree: &str,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, DataStoreError> {
+        Ok(self.get_ref(tree, key)?.map(|v| f(&v)))
     }
 
     pub fn scan<K, R>(&self, tree: &str, range: R) -> Result<BTreeIter<'_, S, K, R>, DataStoreError>

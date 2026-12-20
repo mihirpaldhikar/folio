@@ -48,7 +48,7 @@ impl Drop for SharedGuard<'_> {
 impl<'a> SharedGuard<'a> {
     #[inline]
     pub fn page_id(&self) -> PageId {
-        unsafe { *self.frame.page_id.get() }
+        self.frame.page_id()
     }
 
     #[inline]
@@ -99,7 +99,7 @@ impl Drop for ExclusiveGuard<'_> {
 impl<'a> ExclusiveGuard<'a> {
     #[inline]
     pub fn page_id(&self) -> PageId {
-        unsafe { *self.frame.page_id.get() }
+        self.frame.page_id()
     }
 
     #[inline]
@@ -117,5 +117,19 @@ impl ExclusiveGuard<'_> {
     #[inline]
     pub fn swizzled_children(&self) -> u32 {
         self.frame.swizzled_children.load(Ordering::Acquire)
+    }
+}
+
+pub struct ValueGuard<'a> {
+    pub(crate) guard: SharedGuard<'a>,
+    pub(crate) range: std::ops::Range<usize>,
+}
+
+impl Deref for ValueGuard<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.guard[self.range.clone()]
     }
 }

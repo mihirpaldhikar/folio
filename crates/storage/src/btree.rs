@@ -24,7 +24,7 @@ use crate::page::{
     NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageStore,
     PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
 };
-use crate::pool::{BufferError, BufferPool, ExclusiveGuard, SharedGuard};
+use crate::pool::{BufferError, BufferPool, ExclusiveGuard, SharedGuard, ValueGuard};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref, DerefMut, RangeBounds};
@@ -110,20 +110,33 @@ impl<P> BTree<P> {
 }
 
 impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
+    pub(crate) fn get_guard_in(
+        pool: &'a BufferPool<S>,
+        root: PageId,
+        key: &[u8],
+    ) -> Result<Option<ValueGuard<'a>>, BTreeError> {
+        let mut guard = pool.pin_root_shared(root)?;
+        loop {
+            let offset = match Page::open(&*guard)? {
+                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Leaf(leaf) => {
+                    let Some(range) = leaf.val_range_of(key) else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(ValueGuard { guard, range }));
+                }
+                Page::Internal(internal) => internal.lookup_child_offset(key),
+            };
+            guard = pool.resolve_swip(guard, offset)?;
+        }
+    }
+
     pub(crate) fn get_in(
         pool: &'a BufferPool<S>,
         root: PageId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, BTreeError> {
-        let mut guard = pool.pin_shared(root)?;
-        loop {
-            let offset = match Page::open(&*guard)? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
-                Page::Leaf(leaf) => return Ok(leaf.into_val(key).map(|v| v.to_vec())),
-                Page::Internal(internal) => internal.lookup_child_offset(key),
-            };
-            guard = pool.resolve_swip(guard, offset)?;
-        }
+        Ok(Self::get_guard_in(pool, root, key)?.map(|v| v.to_vec()))
     }
 
     pub(crate) fn scan_in<K, R>(
@@ -148,7 +161,7 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
             });
         }
 
-        let mut guard = pool.pin_shared(root)?;
+        let mut guard = pool.pin_root_shared(root)?;
         let mut depth = 0;
 
         let (guard, slot_idx) = loop {
@@ -260,7 +273,7 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         let mut depth = 0usize;
 
         let (curr, insert_res) = {
-            let mut guard = self.pool.pin_shared(self.root())?;
+            let mut guard = self.pool.pin_root_shared(self.root())?;
             loop {
                 if depth >= MAX_DEPTH {
                     return Err(BTreeError::Page(PageError::CorruptedPage));
@@ -348,7 +361,7 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         let mut depth = 0usize;
 
         let underfull = {
-            let mut guard = self.pool.pin_shared(self.root())?;
+            let mut guard = self.pool.pin_root_shared(self.root())?;
             let slot_idx = loop {
                 if depth >= MAX_DEPTH {
                     return Err(BTreeError::Page(PageError::CorruptedPage));
