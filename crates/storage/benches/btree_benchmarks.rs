@@ -24,12 +24,12 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use storage::{DataStore, TreeKind};
+use storage::{DataStore, MemoryStore, TreeKind};
 
 const TREE: &str = "bench";
 
-fn new_store() -> DataStore {
-    let mut store = DataStore::new();
+fn new_store() -> DataStore<MemoryStore> {
+    let mut store = DataStore::open(MemoryStore::new(), 1024).unwrap();
     store.create_tree(TREE, TreeKind::Table).unwrap();
     store
 }
@@ -58,7 +58,7 @@ fn shuffle_keys(keys: &[[u8; 8]]) -> Vec<[u8; 8]> {
     out
 }
 
-fn build_store(keys: &[[u8; 8]]) -> DataStore {
+fn build_store(keys: &[[u8; 8]]) -> DataStore<MemoryStore> {
     let mut store = new_store();
     for k in keys {
         store.insert(TREE, k, k).unwrap();

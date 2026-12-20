@@ -20,7 +20,7 @@
  * SOFTWARE.
  */
 use crate::btree::BTreeError;
-use crate::page::{MAX_KEY_SIZE, META_PAGE_ID, MetaData, PageError, PageId, PageType};
+use crate::page::{MAX_KEY_SIZE, META_PAGE_ID, MetaData, PageError, PageId, PageStore, PageType};
 use crate::pod::Pod;
 use crate::{BTree, BTreeIter, BufferError, BufferPool};
 use hashbrown::{HashMap, HashSet};
@@ -118,32 +118,30 @@ fn validate_tree_name(name: &str) -> Result<(), DataStoreError> {
     Ok(())
 }
 
-pub struct DataStore {
-    pool: BufferPool,
+pub struct DataStore<S: PageStore> {
+    pool: BufferPool<S>,
     trees: HashMap<String, TreeInfo, BuildHasherDefault<FxHasher>>,
 }
 
-impl DataStore {
-    pub fn new() -> Self {
-        Self {
-            pool: BufferPool::new(),
-            trees: HashMap::with_capacity_and_hasher(10, BuildHasherDefault::default()),
-        }
+impl<S: PageStore> DataStore<S> {
+    pub fn open(medium: S, pool_capacity: usize) -> Result<Self, DataStoreError> {
+        let pool = BufferPool::open(medium, pool_capacity)?;
+        Self::from_pool(pool)
     }
 
     pub fn commit(&mut self) -> Result<(), DataStoreError> {
         Ok(self.pool.commit()?)
     }
 
-    pub(crate) fn from_pool(pool: BufferPool) -> Result<Self, DataStoreError> {
-        let meta = *pool.metadata();
+    pub(crate) fn from_pool(pool: BufferPool<S>) -> Result<Self, DataStoreError> {
+        let meta = pool.metadata();
         let mut trees = HashMap::with_hasher(BuildHasherDefault::default());
         let mut ids = HashSet::new();
 
         for entry in &BTree::catalog(&pool) {
             let (k, v) = entry?;
-            let name = std::str::from_utf8(k).map_err(|_| DataStoreError::Corrupted)?;
-            let info = TreeInfo::decode(v)?;
+            let name = std::str::from_utf8(&k).map_err(|_| DataStoreError::Corrupted)?;
+            let info = TreeInfo::decode(&v)?;
             let ok = info.validate(meta) && ids.insert(info.id);
             if !ok {
                 return Err(DataStoreError::Corrupted);
@@ -154,8 +152,8 @@ impl DataStore {
     }
 }
 
-impl DataStore {
-    pub fn get(&self, tree: &str, key: &[u8]) -> Result<Option<&[u8]>, DataStoreError> {
+impl<S: PageStore> DataStore<S> {
+    pub fn get(&self, tree: &str, key: &[u8]) -> Result<Option<Vec<u8>>, DataStoreError> {
         let info = self
             .trees
             .get(tree)
@@ -163,7 +161,7 @@ impl DataStore {
         Ok(BTree::get_in(&self.pool, info.root, key)?)
     }
 
-    pub fn scan<K, R>(&self, tree: &str, range: R) -> Result<BTreeIter<'_, K, R>, DataStoreError>
+    pub fn scan<K, R>(&self, tree: &str, range: R) -> Result<BTreeIter<'_, S, K, R>, DataStoreError>
     where
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
@@ -175,19 +173,19 @@ impl DataStore {
         Ok(BTree::scan_in(&self.pool, info.root, range)?)
     }
 
-    pub fn iter(&self, tree: &str) -> Result<BTreeIter<'_, [u8], RangeFull>, DataStoreError> {
+    pub fn iter(&self, tree: &str) -> Result<BTreeIter<'_, S, [u8], RangeFull>, DataStoreError> {
         self.scan(tree, ..)
     }
 }
 
-impl DataStore {
+impl<S: PageStore> DataStore<S> {
     pub fn create_tree(&mut self, name: &str, kind: TreeKind) -> Result<u64, DataStoreError> {
         validate_tree_name(name)?;
         if self.trees.contains_key(name) {
             return Err(DataStoreError::TreeExists(name.to_owned()));
         }
 
-        let root = self.pool.alloc(PageType::Leaf);
+        let root = self.pool.alloc(PageType::Leaf)?;
         let id = self.pool.next_tree_id();
         let info = TreeInfo {
             id,
@@ -249,11 +247,11 @@ impl DataStore {
     }
 }
 
-impl DataStore {
+impl<S: PageStore> DataStore<S> {
     fn with_tree<R>(
         &mut self,
         name: &str,
-        f: impl FnOnce(&mut BTree<&mut BufferPool>) -> R,
+        f: impl FnOnce(&mut BTree<&mut BufferPool<S>>) -> R,
     ) -> Result<R, DataStoreError> {
         let info = self
             .trees

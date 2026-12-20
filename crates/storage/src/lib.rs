@@ -21,13 +21,14 @@
  */
 
 mod btree;
+mod datastore;
 mod page;
 mod pod;
 mod pool;
-mod datastore;
 
 pub use btree::{BTree, BTreeIter};
 pub use datastore::{DataStore, DataStoreError, TreeKind};
+pub use page::{DiskStore, MemoryStore, PageStore};
 pub use pool::{BufferError, BufferPool};
 
 pub trait KeyPrefix: Copy + Ord {

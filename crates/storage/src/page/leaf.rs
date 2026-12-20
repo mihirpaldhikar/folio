@@ -161,6 +161,18 @@ impl<'a> LeafPage<&'a RawPage> {
         let page: &'a RawPage = self.0;
         Some((&page[slot.key_range()], &page[slot.val_range()]))
     }
+
+    #[inline]
+    pub(crate) fn entry_at(&self, idx: usize) -> Option<(&'a [u8], &'a [u8])> {
+        let slot = *self.read_slot(idx);
+
+        if slot.is_tombstone() {
+            return None;
+        }
+
+        let page: &'a RawPage = self.0;
+        Some((&page[slot.key_range()], &page[slot.val_range()]))
+    }
 }
 
 impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P, CAPACITY> {

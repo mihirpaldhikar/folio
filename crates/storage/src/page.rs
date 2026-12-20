@@ -31,6 +31,7 @@ pub(crate) use internal::InternalPage;
 pub(crate) use leaf::LeafPage;
 pub(crate) use meta::{MetaData, MetaPage};
 use std::ops::{Deref, DerefMut};
+pub use store::{DiskStore, MemoryStore, PageStore};
 
 pub const PAGE_SIZE: usize = 4096;
 

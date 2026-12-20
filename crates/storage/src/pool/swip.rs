@@ -33,7 +33,7 @@ use std::ptr::NonNull;
 pub(crate) struct Swip(u64);
 
 impl Swip {
-    const UNSWIZZLED_BIT: u64 = 1u64 << 63;
+    pub(crate) const UNSWIZZLED_BIT: u64 = 1u64 << 63;
 
     #[inline]
     pub(crate) fn null() -> Self {
