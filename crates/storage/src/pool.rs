@@ -22,6 +22,7 @@
 mod swip;
 mod latch;
 mod frame;
+mod guard;
 
 use crate::page::{
     META_PAGE_ID, MetaData, MetaPage, NULL_PAGE_ID, PAGE_SIZE, PageError, PageHeader, PageId,
