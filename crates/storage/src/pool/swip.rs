@@ -20,6 +20,7 @@
  * SOFTWARE.
  */
 use crate::page::{NULL_PAGE_ID, PageId};
+use crate::pool::frame::BufferFrame;
 use std::ptr::NonNull;
 
 /// 64-bit Swizzled Pointer is used to convert persistent references (disk-based references)
@@ -108,6 +109,22 @@ impl Swip {
     pub(crate) fn as_ptr<T>(self) -> Option<NonNull<T>> {
         if self.is_swizzled() {
             NonNull::new(self.0 as usize as *mut T)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn from_frame(frame: NonNull<BufferFrame>) -> Self {
+        let addr = frame.as_ptr() as u64;
+        debug_assert!(addr != 0 && (addr & Self::UNSWIZZLED_BIT) == 0);
+        Self(addr)
+    }
+
+    #[inline]
+    pub fn as_frame(self) -> Option<NonNull<BufferFrame>> {
+        if self.is_swizzled() {
+            NonNull::new(self.0 as *mut BufferFrame)
         } else {
             None
         }
