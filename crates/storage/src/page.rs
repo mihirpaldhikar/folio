@@ -23,6 +23,7 @@ mod header;
 mod internal;
 mod leaf;
 mod meta;
+mod store;
 
 use crate::pod::Pod;
 pub(crate) use header::PageHeader;

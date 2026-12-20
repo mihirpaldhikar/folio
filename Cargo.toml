@@ -23,6 +23,7 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 crc32c = { version = "0.6.9" }
 hashbrown = { version = "0.17.2" }
 rustc-hash = { version = "2.1.5" }
+parking_lot = { version = "0.13.0" }
 
 # Alloctor
 mimalloc = { version = "0.1.52", features = ["secure"] }

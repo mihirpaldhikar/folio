@@ -8,6 +8,7 @@ thiserror.workspace = true
 crc32c.workspace = true
 hashbrown.workspace = true
 rustc-hash = { version = "2.1.5" }
+parking_lot.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
