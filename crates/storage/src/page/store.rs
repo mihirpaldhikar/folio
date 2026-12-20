@@ -19,8 +19,12 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-use crate::page::{PageId, RawPage};
+use crate::page::{PAGE_SIZE, PageId, RawPage};
+use parking_lot::{Mutex, RwLock};
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub trait PageStore: Send + Sync {
     /// Total number of pages currently backed by this medium.
@@ -44,5 +48,161 @@ pub trait PageStore: Send + Sync {
             self.write_page(page_id, buf)?;
         }
         Ok(())
+    }
+}
+
+pub struct MemoryStore {
+    pages: RwLock<Vec<RawPage>>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self {
+            pages: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+impl PageStore for MemoryStore {
+    fn page_count(&self) -> u64 {
+        self.pages.read().len() as u64
+    }
+
+    fn allocate_page(&self) -> io::Result<PageId> {
+        let mut pages = self.pages.write();
+        let id = pages.len() as PageId;
+        pages.push(RawPage::new());
+        Ok(id)
+    }
+
+    fn read_page(&self, page_id: PageId, buf: &mut RawPage) -> io::Result<()> {
+        let pages = self.pages.read();
+        let src = pages.get(page_id as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("read out of bounds: page {page_id}"),
+            )
+        })?;
+        buf.copy_from_slice(&**src);
+        Ok(())
+    }
+
+    fn write_page(&self, page_id: PageId, buf: &RawPage) -> io::Result<()> {
+        let mut pages = self.pages.write();
+        let dst = pages.get_mut(page_id as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("write out of bounds: page {page_id}"),
+            )
+        })?;
+        dst.copy_from_slice(&**buf);
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct DiskStore {
+    file: File,
+    page_count: AtomicU64,
+    alloc_lock: Mutex<()>,
+    #[cfg(not(unix))]
+    seek_lock: Mutex<()>,
+}
+
+impl DiskStore {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)?;
+
+        let len = file.metadata()?.len();
+        if len % PAGE_SIZE as u64 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file size {len} is not a multiple of PAGE_SIZE ({PAGE_SIZE})"),
+            ));
+        }
+
+        Ok(Self {
+            file,
+            page_count: AtomicU64::new(len / PAGE_SIZE as u64),
+            alloc_lock: Mutex::new(()),
+            #[cfg(not(unix))]
+            seek_lock: Mutex::new(()),
+        })
+    }
+
+    fn check_bounds(&self, page_id: PageId) -> io::Result<u64> {
+        let count = self.page_count.load(Ordering::Acquire);
+        if page_id >= count {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("page {page_id} out of bounds (page_count={count})"),
+            ));
+        }
+        Ok(page_id * PAGE_SIZE as u64)
+    }
+}
+
+impl PageStore for DiskStore {
+    fn page_count(&self) -> u64 {
+        self.page_count.load(Ordering::Acquire)
+    }
+
+    fn allocate_page(&self) -> io::Result<PageId> {
+        let _guard = self.alloc_lock.lock();
+        let id = self.page_count.load(Ordering::Acquire);
+        let new_len = (id + 1)
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file size overflow"))?;
+
+        self.file.set_len(new_len)?;
+        self.page_count.store(id + 1, Ordering::Release);
+        Ok(id)
+    }
+
+    fn read_page(&self, page_id: PageId, buf: &mut RawPage) -> io::Result<()> {
+        let offset = self.check_bounds(page_id)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(&mut **buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let _guard = self.seek_lock.lock().unwrap();
+            let mut f = &self.file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut **buf)
+        }
+    }
+
+    fn write_page(&self, page_id: PageId, buf: &RawPage) -> io::Result<()> {
+        let offset = self.check_bounds(page_id)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(&**buf, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let _guard = self.seek_lock.lock().unwrap();
+            let mut f = &self.file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(&**buf)
+        }
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
     }
 }
