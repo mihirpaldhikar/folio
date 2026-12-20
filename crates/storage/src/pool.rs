@@ -19,6 +19,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+mod swip;
+
 use crate::page::{
     META_PAGE_ID, MetaData, MetaPage, NULL_PAGE_ID, PAGE_SIZE, PageError, PageHeader, PageId,
     PageType, RawPage,
