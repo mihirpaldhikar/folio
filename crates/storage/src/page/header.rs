@@ -48,6 +48,9 @@ const _: () = {
 };
 
 impl PageHeader {
+    pub(crate) const LEFTMOST_CHILD_OFFSET: usize =
+        std::mem::offset_of!(PageHeader, leftmost_child);
+
     pub(crate) fn new(page_type: PageType) -> Self {
         Self::with_page_size(page_type, PAGE_SIZE)
     }

@@ -155,6 +155,20 @@ impl<P: Deref<Target = RawPage<CAPACITY>>, const CAPACITY: usize> InternalPage<P
         self.header().leftmost_child
     }
 
+    #[inline]
+    pub(crate) fn child_offset_at_pos(&self, pos: usize) -> usize {
+        if pos == 0 {
+            PageHeader::LEFTMOST_CHILD_OFFSET
+        } else {
+            InternalSlot::range(pos - 1).start + std::mem::offset_of!(InternalSlot, child)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lookup_child_offset(&self, key: &[u8]) -> usize {
+        self.child_offset_at_pos(self.child_pos(key))
+    }
+
     pub(crate) fn child_at(&self, idx: usize) -> PageId {
         self.read_slot(idx).child
     }

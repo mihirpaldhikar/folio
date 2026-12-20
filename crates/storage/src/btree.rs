@@ -24,7 +24,7 @@ use crate::page::{
     NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageStore,
     PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
 };
-use crate::pool::{BufferError, BufferPool, SharedGuard};
+use crate::pool::{BufferError, BufferPool, ExclusiveGuard, SharedGuard};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref, DerefMut, RangeBounds};
@@ -115,14 +115,14 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
         root: PageId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, BTreeError> {
-        let mut current = root;
+        let mut guard = pool.pin_shared(root)?;
         loop {
-            let guard = pool.pin_shared(current)?;
-            match Page::open(&*guard)? {
+            let offset = match Page::open(&*guard)? {
                 Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Leaf(leaf) => return Ok(leaf.into_val(key).map(|v| v.to_vec())),
-                Page::Internal(internal) => current = internal.lookup_child(key),
-            }
+                Page::Internal(internal) => internal.lookup_child_offset(key),
+            };
+            guard = pool.resolve_swip(guard, offset)?;
         }
     }
 
@@ -148,26 +148,23 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
             });
         }
 
-        let mut curr = root;
+        let mut guard = pool.pin_shared(root)?;
         let mut depth = 0;
 
         let (guard, slot_idx) = loop {
             depth += 1;
-            if depth > MAX_DEPTH || curr == NULL_PAGE_ID {
+            if depth > MAX_DEPTH {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
             }
 
-            let guard = pool.pin_shared(curr)?;
-            match Page::open(&*guard)? {
+            let offset = match Page::open(&*guard)? {
                 Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
-                Page::Internal(internal) => {
-                    curr = match range.start_bound() {
-                        Bound::Included(k) | Bound::Excluded(k) => {
-                            internal.lookup_child(k.as_ref())
-                        }
-                        Bound::Unbounded => internal.leftmost_child(),
-                    };
-                }
+                Page::Internal(internal) => match range.start_bound() {
+                    Bound::Included(k) | Bound::Excluded(k) => {
+                        internal.lookup_child_offset(k.as_ref())
+                    }
+                    Bound::Unbounded => PageHeader::LEFTMOST_CHILD_OFFSET,
+                },
                 Page::Leaf(leaf) => {
                     let slot_idx = match range.start_bound() {
                         Bound::Included(k) => match leaf.binary_search(k.as_ref()) {
@@ -181,7 +178,8 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
                     };
                     break (guard, slot_idx);
                 }
-            }
+            };
+            guard = pool.resolve_swip(guard, offset)?;
         };
 
         let mut iter = BTreeIter {
@@ -235,9 +233,9 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             out.push(id);
             let guard = self.pool.pin_shared(id)?;
             if let Page::Internal(node) = Page::open(&*guard)? {
-                stack.push(node.leftmost_child());
+                stack.push(self.pool.swip_page_id(node.leftmost_child()));
                 for i in 0..node.slot_count() {
-                    stack.push(node.child_at(i));
+                    stack.push(self.pool.swip_page_id(node.child_at(i)));
                 }
             }
         }
@@ -261,32 +259,40 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         let mut path = [NULL_PAGE_ID; MAX_DEPTH];
         let mut depth = 0usize;
 
-        let mut curr = self.root();
-        loop {
-            if depth >= MAX_DEPTH {
-                return Err(BTreeError::Page(PageError::CorruptedPage));
-            }
-
-            let guard = self.pool.pin_shared(curr)?;
-            match Page::open(&*guard)? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
-                Page::Internal(internal) => {
-                    path[depth] = curr;
-                    depth += 1;
-                    curr = internal.lookup_child(key);
+        let (curr, insert_res) = {
+            let mut guard = self.pool.pin_shared(self.root())?;
+            loop {
+                if depth >= MAX_DEPTH {
+                    return Err(BTreeError::Page(PageError::CorruptedPage));
                 }
-                Page::Leaf(_) => break,
+                let offset = match Page::open(&*guard)? {
+                    Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                    Page::Internal(internal) => {
+                        path[depth] = guard.page_id();
+                        depth += 1;
+                        internal.lookup_child_offset(key)
+                    }
+                    Page::Leaf(_) => break,
+                };
+                guard = self.pool.resolve_swip(guard, offset)?;
             }
-        }
 
-        {
-            let mut leaf_guard = self.pool.pin_exclusive(curr)?;
+            let curr = guard.page_id();
+            let mut leaf_guard = match guard.try_upgrade() {
+                Ok(g) => g,
+                Err(g) => {
+                    drop(g);
+                    self.pool.pin_exclusive(curr)?
+                }
+            };
             let mut leaf = Page::open(&mut *leaf_guard)?.into_leaf()?;
-            match leaf.insert(key, val) {
-                Ok(()) => return Ok(()),
-                Err(PageError::PageFull) => {}
-                Err(e) => return Err(BTreeError::Page(e)),
-            }
+            (curr, leaf.insert(key, val))
+        };
+
+        match insert_res {
+            Ok(()) => return Ok(()),
+            Err(PageError::PageFull) => {}
+            Err(e) => return Err(BTreeError::Page(e)),
         }
 
         let mut carry = Some(self.split_leaf(curr, key, val)?);
@@ -313,6 +319,7 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
                 Some(parent_id) => {
                     let insert_res = {
                         let mut parent_guard = self.pool.pin_exclusive(parent_id)?;
+                        unswizzle_internal(&*self.pool, &mut parent_guard)?;
                         let mut parent = InternalPage::open(&mut *parent_guard)?;
                         parent.insert(&separator_key, right_id)
                     };
@@ -339,29 +346,37 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
 
         let mut path = [(NULL_PAGE_ID, 0usize); MAX_DEPTH];
         let mut depth = 0usize;
-        let mut curr = self.root();
-        let slot_idx = loop {
-            if depth >= MAX_DEPTH {
-                return Err(BTreeError::Page(PageError::CorruptedPage));
-            }
-            let guard = self.pool.pin_shared(curr)?;
-            match Page::open(&*guard)? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
-                Page::Internal(internal) => {
-                    let pos = internal.child_pos(key);
-                    path[depth] = (curr, pos);
-                    depth += 1;
-                    curr = internal.child_at_pos(pos);
-                }
-                Page::Leaf(leaf) => match leaf.binary_search(key) {
-                    Ok(idx) if !leaf.read_slot(idx).is_tombstone() => break idx,
-                    _ => return Ok(false),
-                },
-            }
-        };
 
         let underfull = {
-            let mut leaf_guard = self.pool.pin_exclusive(curr)?;
+            let mut guard = self.pool.pin_shared(self.root())?;
+            let slot_idx = loop {
+                if depth >= MAX_DEPTH {
+                    return Err(BTreeError::Page(PageError::CorruptedPage));
+                }
+                let offset = match Page::open(&*guard)? {
+                    Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                    Page::Internal(internal) => {
+                        let pos = internal.child_pos(key);
+                        path[depth] = (guard.page_id(), pos);
+                        depth += 1;
+                        internal.child_offset_at_pos(pos)
+                    }
+                    Page::Leaf(leaf) => match leaf.binary_search(key) {
+                        Ok(idx) if !leaf.read_slot(idx).is_tombstone() => break idx,
+                        _ => return Ok(false),
+                    },
+                };
+                guard = self.pool.resolve_swip(guard, offset)?;
+            };
+
+            let curr = guard.page_id();
+            let mut leaf_guard = match guard.try_upgrade() {
+                Ok(g) => g,
+                Err(g) => {
+                    drop(g);
+                    self.pool.pin_exclusive(curr)?
+                }
+            };
             let mut leaf = LeafPage(&mut *leaf_guard);
             let removed = leaf.delete_at(slot_idx);
             debug_assert!(removed);
@@ -564,14 +579,14 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         };
 
         let old_leftmost = {
-            let left_guard = self.pool.pin_shared(left_id)?;
+            let mut left_guard = self.pool.pin_exclusive(left_id)?;
+            unswizzle_internal(&*self.pool, &mut left_guard)?;
             let left = InternalPage::open(&*left_guard)?;
             for i in 0..left.slot_count() {
                 scratch
                     .insert(left.key_at(i), left.child_at(i))
                     .expect("scratch page always fits");
             }
-
             left.leftmost_child()
         };
 
@@ -603,6 +618,7 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         let right_id = self.pool.alloc(PageType::Internal)?;
         {
             let (mut left_raw, mut right_raw) = self.pool.pin_two_exclusive(left_id, right_id)?;
+            unswizzle_internal(&*self.pool, &mut left_raw)?;
 
             left_raw.fill(0);
             let mut left_header = PageHeader::with_page_size(PageType::Internal, PAGE_SIZE);
@@ -614,13 +630,13 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
             right_header.leftmost_child = right_leftmost;
             right_header.write(&mut *right_raw);
 
-            let mut left = InternalPage::open(left_raw)?;
+            let mut left = InternalPage::open(&mut *left_raw)?;
             for i in 0..mid {
                 left.insert(scratch.key_at(i), scratch.child_at(i))
                     .expect("left half must fit");
             }
 
-            let mut right = InternalPage::open(right_raw)?;
+            let mut right = InternalPage::open(&mut *right_raw)?;
             for i in mid + 1..count {
                 right
                     .insert(scratch.key_at(i), scratch.child_at(i))
@@ -641,14 +657,19 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
                 return Ok(());
             }
 
-            let (slots, used, only_child) = {
+            let (slots, used) = {
                 let p_guard = self.pool.pin_shared(parent_id)?;
                 let p = InternalPage::open(&*p_guard)?;
-                (p.slot_count(), p.used_bytes(), p.leftmost_child())
+                (p.slot_count(), p.used_bytes())
             };
 
             if level == 0 {
                 if slots == 0 {
+                    let only_child = {
+                        let mut p_guard = self.pool.pin_exclusive(parent_id)?;
+                        unswizzle_internal(&*self.pool, &mut p_guard)?;
+                        InternalPage::open(&*p_guard)?.leftmost_child()
+                    };
                     self.set_root(only_child);
                     self.pool.free(parent_id)?;
                 }
@@ -682,8 +703,8 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
             let p_guard = self.pool.pin_shared(parent_id)?;
             let parent = InternalPage::open(&*p_guard)?;
             (
-                parent.child_at_pos(sep_idx),
-                parent.child_at_pos(sep_idx + 1),
+                self.pool.swip_page_id(parent.child_at_pos(sep_idx)),
+                self.pool.swip_page_id(parent.child_at_pos(sep_idx + 1)),
                 StackKey::new(parent.key_at(sep_idx))?,
             )
         };
@@ -716,11 +737,16 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         }
 
         let leaf_next = {
-            let (mut left_raw, right_raw) = self.pool.pin_two_exclusive(left_id, right_id)?;
+            let (mut left_raw, mut right_raw) = self.pool.pin_two_exclusive(left_id, right_id)?;
+            if !left_is_leaf {
+                unswizzle_internal(&*self.pool, &mut left_raw)?;
+                unswizzle_internal(&*self.pool, &mut right_raw)?;
+            }
+
             match Page::open(&mut *left_raw)? {
                 Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
                 Page::Leaf(mut left) => {
-                    let right = LeafPage::open(right_raw)?;
+                    let right = LeafPage::open(&*right_raw)?;
                     left.compact();
                     for i in 0..right.slot_count() {
                         if right.read_slot(i).is_tombstone() {
@@ -734,7 +760,7 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
                     Some(next)
                 }
                 Page::Internal(mut left) => {
-                    let right = InternalPage::open(right_raw)?;
+                    let right = InternalPage::open(&*right_raw)?;
                     left.insert(&sep, right.leftmost_child())
                         .expect("used bytes were checked to fit");
                     for i in 0..right.slot_count() {
@@ -748,6 +774,7 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
 
         {
             let mut parent_guard = self.pool.pin_exclusive(parent_id)?;
+            unswizzle_internal(&*self.pool, &mut parent_guard)?;
             InternalPage::open(&mut *parent_guard)?.delete_slot(sep_idx);
         }
 
@@ -761,6 +788,24 @@ impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
         self.pool.free(right_id)?;
         Ok(true)
     }
+}
+
+fn unswizzle_internal<S: PageStore>(
+    pool: &BufferPool<S>,
+    guard: &mut ExclusiveGuard<'_>,
+) -> Result<(), BTreeError> {
+    if guard.swizzled_children() == 0 {
+        return Ok(());
+    }
+    let slot_count = InternalPage::open(&**guard)?.slot_count();
+    for pos in 0..=slot_count {
+        if guard.swizzled_children() == 0 {
+            break;
+        }
+        let offset = InternalPage::open(&**guard)?.child_offset_at_pos(pos);
+        pool.unswizzle_child(guard, offset)?;
+    }
+    Ok(())
 }
 
 pub struct BTreeIter<'a, S: PageStore, K: ?Sized, R> {

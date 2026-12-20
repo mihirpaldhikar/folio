@@ -432,30 +432,30 @@ impl<S: PageStore> BufferPool<S> {
         Ok(ExclusiveGuard { frame })
     }
 
-    fn unswizzle_child(
+    pub(crate) fn unswizzle_child(
         &self,
         parent: &mut ExclusiveGuard<'_>,
         byte_offset: usize,
     ) -> Result<PageId, BufferError> {
-        let swip = read_swip(parent, byte_offset)?;
-        if let Some(frame_ptr) = swip.as_frame() {
-            let child = unsafe { frame_ptr.as_ref() };
-            let _guard = self.state.lock();
-            let child_page_id = unsafe { *child.page_id.get() };
-            write_swip_raw(
-                unsafe { &mut *parent.frame.data.get() },
-                byte_offset,
-                Swip::from_page_id(child_page_id),
-            )?;
-            unsafe { *child.parent.get() = None };
-            parent
-                .frame
-                .swizzled_children
-                .fetch_sub(1, Ordering::AcqRel);
-            Ok(child_page_id)
-        } else {
-            Ok(swip.as_page_id().unwrap_or(NULL_PAGE_ID))
-        }
+        let swip = read_swip(&**parent, byte_offset)?;
+        let Some(frame_ptr) = swip.as_frame() else {
+            return Ok(swip.as_page_id().unwrap_or(NULL_PAGE_ID));
+        };
+
+        let child = unsafe { frame_ptr.as_ref() };
+        let _st = self.state.lock();
+        let child_page_id = unsafe { *child.page_id.get() };
+        write_swip_raw(
+            unsafe { &mut *parent.frame.data.get() },
+            byte_offset,
+            Swip::from_page_id(child_page_id),
+        )?;
+        unsafe { *child.parent.get() = None };
+        parent
+            .frame
+            .swizzled_children
+            .fetch_sub(1, Ordering::AcqRel);
+        Ok(child_page_id)
     }
 
     fn relocate_swip(
@@ -809,6 +809,69 @@ impl<S: PageStore> BufferPool<S> {
                 parent_frame.latch.unlock_exclusive();
             }
             unsafe { *frame.parent.get() = None };
+        }
+    }
+}
+
+impl<P: PageStore> BufferPool<P> {
+    pub(crate) fn resolve_swip<'a>(
+        &'a self,
+        parent: SharedGuard<'a>,
+        byte_offset: usize,
+    ) -> Result<SharedGuard<'a>, BufferError> {
+        let swip = read_swip(&*parent, byte_offset)?;
+
+        if let Some(frame_ptr) = swip.as_frame() {
+            let child = unsafe { frame_ptr.as_ref() };
+            child.latch.lock_shared();
+            drop(parent);
+            return Ok(SharedGuard { frame: child });
+        }
+
+        let child_pid = swip.as_page_id().expect("non-swizzled swip has page_id");
+        let parent_frame = parent.frame;
+        let parent_pid = parent.page_id();
+        drop(parent);
+
+        let child = self.fetch_frame(child_pid, None)?;
+
+        {
+            let _st = self.state.lock();
+            if unsafe { *parent_frame.state.get() } == FrameState::Hot
+                && unsafe { *parent_frame.page_id.get() } == parent_pid
+                && unsafe { (*child.parent.get()).is_none() }
+                && parent_frame.latch.try_lock_exclusive()
+            {
+                let parent_data = unsafe { &mut *parent_frame.data.get() };
+                if read_swip(parent_data, byte_offset).ok() == Some(Swip::from_page_id(child_pid)) {
+                    let _ = write_swip_raw(
+                        parent_data,
+                        byte_offset,
+                        Swip::from_frame(NonNull::from(child)),
+                    );
+                    unsafe {
+                        *child.parent.get() = Some(ParentSwip {
+                            frame_idx: parent_frame.index,
+                            byte_offset,
+                        });
+                    }
+                    parent_frame
+                        .swizzled_children
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                parent_frame.latch.unlock_exclusive();
+            }
+        }
+
+        Ok(SharedGuard { frame: child })
+    }
+
+    #[inline]
+    pub(crate) fn swip_page_id(&self, raw_swip: u64) -> PageId {
+        let swip = Swip::from_raw(raw_swip);
+        match swip.as_frame() {
+            Some(ptr) => unsafe { *ptr.as_ref().page_id.get() },
+            None => swip.as_page_id().unwrap_or(NULL_PAGE_ID),
         }
     }
 }

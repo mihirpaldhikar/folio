@@ -55,6 +55,17 @@ impl<'a> SharedGuard<'a> {
     pub fn frame_index(&self) -> usize {
         self.frame.index
     }
+
+    #[inline]
+    pub fn try_upgrade(self) -> Result<ExclusiveGuard<'a>, Self> {
+        if self.frame.latch.try_upgrade() {
+            let frame = self.frame;
+            std::mem::forget(self);
+            Ok(ExclusiveGuard { frame })
+        } else {
+            Err(self)
+        }
+    }
 }
 
 pub struct ExclusiveGuard<'a> {
@@ -99,5 +110,12 @@ impl<'a> ExclusiveGuard<'a> {
     #[inline]
     pub fn mark_dirty(&self) {
         self.frame.dirty.store(true, Ordering::Release);
+    }
+}
+
+impl ExclusiveGuard<'_> {
+    #[inline]
+    pub fn swizzled_children(&self) -> u32 {
+        self.frame.swizzled_children.load(Ordering::Acquire)
     }
 }

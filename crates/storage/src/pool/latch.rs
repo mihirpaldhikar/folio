@@ -114,4 +114,17 @@ impl HybridLatch {
         let next = (s & !EXCL_BIT).wrapping_add(VERSION_INC);
         self.state.store(next, Ordering::Release);
     }
+
+    #[inline]
+    pub fn try_upgrade(&self) -> bool {
+        let s = self.state.load(Ordering::Relaxed);
+        debug_assert!((s & EXCL_BIT) == 0 && (s & READERS_MASK) >= 1);
+        if (s & READERS_MASK) != 1 {
+            return false;
+        }
+        let next = (s - 1) | EXCL_BIT;
+        self.state
+            .compare_exchange(s, next, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
 }

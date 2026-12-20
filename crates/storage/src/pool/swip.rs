@@ -37,7 +37,7 @@ impl Swip {
 
     #[inline]
     pub(crate) fn null() -> Self {
-        Self(0)
+        Self(NULL_PAGE_ID)
     }
 
     #[inline]
@@ -67,30 +67,25 @@ impl Swip {
 
     #[inline]
     pub const fn is_swizzled(self) -> bool {
-        self.0 != 0 && (self.0 & Swip::UNSWIZZLED_BIT) == 0
+        self.0 != NULL_PAGE_ID && (self.0 & Self::UNSWIZZLED_BIT) != 0
     }
 
-    pub(crate) fn from_page_id(page_id: PageId) -> Self {
-        if page_id == NULL_PAGE_ID {
-            Self(0)
-        } else {
-            assert_eq!(
-                page_id & Swip::UNSWIZZLED_BIT,
-                0,
-                "page id {page_id} collides with Swip::SWIZZLED"
+    pub fn from_page_id(page_id: PageId) -> Self {
+        if page_id != NULL_PAGE_ID {
+            debug_assert!(
+                (page_id & Self::UNSWIZZLED_BIT) == 0,
+                "page_id collides with UNSWIZZLED_BIT"
             );
-            Self(page_id | Swip::UNSWIZZLED_BIT)
         }
+        Self(page_id)
     }
 
     #[inline]
-    pub(crate) const fn as_page_id(&self) -> Option<PageId> {
-        if self.is_null() {
-            Some(NULL_PAGE_ID)
-        } else if (self.0 & Swip::UNSWIZZLED_BIT) != 0 {
-            Some(self.0 & !Swip::UNSWIZZLED_BIT)
-        } else {
+    pub const fn as_page_id(self) -> Option<PageId> {
+        if self.is_swizzled() {
             None
+        } else {
+            Some(self.0)
         }
     }
 
@@ -117,14 +112,14 @@ impl Swip {
     #[inline]
     pub fn from_frame(frame: NonNull<BufferFrame>) -> Self {
         let addr = frame.as_ptr() as u64;
-        debug_assert!(addr != 0 && (addr & Self::UNSWIZZLED_BIT) == 0);
-        Self(addr)
+        debug_assert!((addr & Self::UNSWIZZLED_BIT) == 0 && (addr & 0b111) == 0);
+        Self(addr | Self::UNSWIZZLED_BIT)
     }
 
     #[inline]
     pub fn as_frame(self) -> Option<NonNull<BufferFrame>> {
         if self.is_swizzled() {
-            NonNull::new(self.0 as *mut BufferFrame)
+            NonNull::new((self.0 & !Self::UNSWIZZLED_BIT) as *mut BufferFrame)
         } else {
             None
         }
