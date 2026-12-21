@@ -107,6 +107,7 @@ impl PageStore for MemoryStore {
 pub struct DiskStore {
     file: File,
     page_count: AtomicU64,
+    physical_pages: AtomicU64,
     alloc_lock: Mutex<()>,
     #[cfg(not(unix))]
     seek_lock: Mutex<()>,
@@ -131,6 +132,7 @@ impl DiskStore {
         Ok(Self {
             file,
             page_count: AtomicU64::new(len / PAGE_SIZE as u64),
+            physical_pages: AtomicU64::new(len / PAGE_SIZE as u64),
             alloc_lock: Mutex::new(()),
             #[cfg(not(unix))]
             seek_lock: Mutex::new(()),
@@ -157,11 +159,18 @@ impl PageStore for DiskStore {
     fn allocate_page(&self) -> io::Result<PageId> {
         let _guard = self.alloc_lock.lock();
         let id = self.page_count.load(Ordering::Acquire);
-        let new_len = (id + 1)
-            .checked_mul(PAGE_SIZE as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file size overflow"))?;
+        let phys = self.physical_pages.load(Ordering::Relaxed);
 
-        self.file.set_len(new_len)?;
+        if id >= phys {
+            const CHUNK: u64 = 256;
+            let new_phys = id + CHUNK;
+            let new_len = new_phys
+                .checked_mul(PAGE_SIZE as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file size overflow"))?;
+            self.file.set_len(new_len)?;
+            self.physical_pages.store(new_phys, Ordering::Relaxed);
+        }
+
         self.page_count.store(id + 1, Ordering::Release);
         Ok(id)
     }
@@ -203,6 +212,15 @@ impl PageStore for DiskStore {
     }
 
     fn sync(&self) -> io::Result<()> {
+        {
+            let _guard = self.alloc_lock.lock();
+            let logical = self.page_count.load(Ordering::Acquire);
+            let phys = self.physical_pages.load(Ordering::Relaxed);
+            if phys != logical {
+                self.file.set_len(logical * PAGE_SIZE as u64)?;
+                self.physical_pages.store(logical, Ordering::Relaxed);
+            }
+        }
         self.file.sync_data()
     }
 }
