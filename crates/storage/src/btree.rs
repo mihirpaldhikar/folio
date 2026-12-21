@@ -27,7 +27,7 @@ use crate::page::{
 use crate::pool::{BufferError, BufferPool, ExclusiveGuard, SharedGuard, ValueGuard};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::ops::{Bound, Deref, DerefMut, RangeBounds};
+use std::ops::{Bound, Deref, RangeBounds};
 use std::range::RangeFull;
 
 const MAX_DEPTH: usize = 32;
@@ -254,9 +254,7 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
         }
         Ok(out)
     }
-}
 
-impl<S: PageStore, P: DerefMut<Target = BufferPool<S>>> BTree<P> {
     pub(crate) fn set_root(&mut self, root: PageId) {
         match &mut self.location {
             RootLocation::Catalog => self.pool.set_catalog_root(root),

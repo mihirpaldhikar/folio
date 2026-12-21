@@ -30,6 +30,7 @@ pub enum FrameState {
     Free = 0,
     Hot = 1,
     Cool = 2,
+    Evicting = 3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,7 +83,8 @@ impl BufferFrame {
         match self.state.load(Ordering::Acquire) {
             0 => FrameState::Free,
             1 => FrameState::Hot,
-            _ => FrameState::Cool,
+            2 => FrameState::Cool,
+            _ => FrameState::Evicting,
         }
     }
 

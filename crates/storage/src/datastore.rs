@@ -22,12 +22,14 @@
 use crate::btree::BTreeError;
 use crate::page::{MAX_KEY_SIZE, META_PAGE_ID, MetaData, PageError, PageId, PageStore, PageType};
 use crate::pod::Pod;
-use crate::pool::ValueGuard;
+use crate::pool::TreeValueGuard;
 use crate::{BTree, BTreeIter, BufferError, BufferPool};
 use hashbrown::{HashMap, HashSet};
+use parking_lot::{ArcRwLockReadGuard, Mutex, RawRwLock, RwLock};
 use rustc_hash::FxHasher;
 use std::hash::BuildHasherDefault;
 use std::ops::{RangeBounds, RangeFull};
+use std::sync::Arc;
 
 const MAX_TREE_NAME: usize = 255;
 const _: () = assert!(MAX_TREE_NAME <= MAX_KEY_SIZE);
@@ -93,6 +95,19 @@ const _: () = {
     assert!(align_of::<TreeInfo>() == 8);
 };
 
+pub struct TreeIter<'a, S: PageStore, K: ?Sized, R> {
+    inner: BTreeIter<'a, S, K, R>,
+    _tree_lock: ArcRwLockReadGuard<RawRwLock, TreeInfo>,
+}
+
+impl<S: PageStore, K: AsRef<[u8]> + ?Sized, R: RangeBounds<K>> Iterator for TreeIter<'_, S, K, R> {
+    type Item = Result<(Vec<u8>, Vec<u8>), BTreeError>;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DataStoreError {
     #[error(transparent)]
@@ -121,7 +136,8 @@ fn validate_tree_name(name: &str) -> Result<(), DataStoreError> {
 
 pub struct DataStore<S: PageStore> {
     pool: BufferPool<S>,
-    trees: HashMap<String, TreeInfo, BuildHasherDefault<FxHasher>>,
+    trees: RwLock<HashMap<String, Arc<RwLock<TreeInfo>>, BuildHasherDefault<FxHasher>>>,
+    catalog_lock: Mutex<()>,
 }
 
 impl<S: PageStore> DataStore<S> {
@@ -130,7 +146,7 @@ impl<S: PageStore> DataStore<S> {
         Self::from_pool(pool)
     }
 
-    pub fn commit(&mut self) -> Result<(), DataStoreError> {
+    pub fn commit(&self) -> Result<(), DataStoreError> {
         Ok(self.pool.commit()?)
     }
 
@@ -147,18 +163,28 @@ impl<S: PageStore> DataStore<S> {
             if !ok {
                 return Err(DataStoreError::Corrupted);
             }
-            trees.insert(name.to_owned(), info);
+            trees.insert(name.to_owned(), Arc::new(RwLock::new(info)));
         }
-        Ok(Self { pool, trees })
+        Ok(Self {
+            pool,
+            trees: RwLock::new(trees),
+            catalog_lock: Mutex::new(()),
+        })
     }
 }
 
 impl<S: PageStore> DataStore<S> {
+    fn tree_entry(&self, name: &str) -> Result<Arc<RwLock<TreeInfo>>, DataStoreError> {
+        self.trees
+            .read()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| DataStoreError::TreeNotFound(name.to_owned()))
+    }
+
     pub fn get(&self, tree: &str, key: &[u8]) -> Result<Option<Vec<u8>>, DataStoreError> {
-        let info = self
-            .trees
-            .get(tree)
-            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
+        let entry = self.tree_entry(tree)?;
+        let info = entry.read();
         Ok(BTree::get_in(&self.pool, info.root, key)?)
     }
 
@@ -166,12 +192,16 @@ impl<S: PageStore> DataStore<S> {
         &self,
         tree: &str,
         key: &[u8],
-    ) -> Result<Option<ValueGuard<'_>>, DataStoreError> {
-        let info = self
-            .trees
-            .get(tree)
-            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
-        Ok(BTree::get_guard_in(&self.pool, info.root, key)?)
+    ) -> Result<Option<TreeValueGuard<'_>>, DataStoreError> {
+        let entry = self.tree_entry(tree)?;
+        let tree_lock = RwLock::read_arc(&entry);
+        let root = tree_lock.root;
+        Ok(
+            BTree::get_guard_in(&self.pool, root, key)?.map(|inner| TreeValueGuard {
+                inner,
+                _tree_lock: tree_lock,
+            }),
+        )
     }
 
     pub fn get_with<R>(
@@ -180,30 +210,36 @@ impl<S: PageStore> DataStore<S> {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>, DataStoreError> {
-        Ok(self.get_ref(tree, key)?.map(|v| f(&v)))
+        let entry = self.tree_entry(tree)?;
+        let info = entry.read();
+        Ok(BTree::get_guard_in(&self.pool, info.root, key)?.map(|v| f(&v)))
     }
 
-    pub fn scan<K, R>(&self, tree: &str, range: R) -> Result<BTreeIter<'_, S, K, R>, DataStoreError>
+    pub fn scan<K, R>(&self, tree: &str, range: R) -> Result<TreeIter<'_, S, K, R>, DataStoreError>
     where
         K: AsRef<[u8]> + ?Sized,
         R: RangeBounds<K>,
     {
-        let info = self
-            .trees
-            .get(tree)
-            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
-        Ok(BTree::scan_in(&self.pool, info.root, range)?)
+        let entry = self.tree_entry(tree)?;
+        let tree_lock = RwLock::read_arc(&entry);
+        let root = tree_lock.root;
+        let inner = BTree::scan_in(&self.pool, root, range)?;
+        Ok(TreeIter {
+            inner,
+            _tree_lock: tree_lock,
+        })
     }
 
-    pub fn iter(&self, tree: &str) -> Result<BTreeIter<'_, S, [u8], RangeFull>, DataStoreError> {
+    pub fn iter(&self, tree: &str) -> Result<TreeIter<'_, S, [u8], RangeFull>, DataStoreError> {
         self.scan(tree, ..)
     }
 }
 
 impl<S: PageStore> DataStore<S> {
-    pub fn create_tree(&mut self, name: &str, kind: TreeKind) -> Result<u64, DataStoreError> {
+    pub fn create_tree(&self, name: &str, kind: TreeKind) -> Result<u64, DataStoreError> {
         validate_tree_name(name)?;
-        if self.trees.contains_key(name) {
+        let mut trees = self.trees.write();
+        if trees.contains_key(name) {
             return Err(DataStoreError::TreeExists(name.to_owned()));
         }
 
@@ -216,52 +252,67 @@ impl<S: PageStore> DataStore<S> {
             flags: 0,
         };
 
-        if let Err(e) = BTree::catalog(&mut self.pool).insert(name.as_bytes(), &info.encode()) {
+        let res = {
+            let _cat = self.catalog_lock.lock();
+            BTree::catalog(&self.pool).insert(name.as_bytes(), &info.encode())
+        };
+        if let Err(e) = res {
             self.pool.free(root)?;
             return Err(e.into());
         }
-        self.trees.insert(name.to_owned(), info);
+
+        trees.insert(name.to_owned(), Arc::new(RwLock::new(info)));
         Ok(id)
     }
 
-    pub fn insert(&mut self, tree: &str, key: &[u8], val: &[u8]) -> Result<(), DataStoreError> {
+    pub fn insert(&self, tree: &str, key: &[u8], val: &[u8]) -> Result<(), DataStoreError> {
         self.with_tree(tree, |t| t.insert(key, val))??;
         Ok(())
     }
 
-    pub fn delete(&mut self, tree: &str, key: &[u8]) -> Result<(), DataStoreError> {
+    pub fn delete(&self, tree: &str, key: &[u8]) -> Result<(), DataStoreError> {
         self.with_tree(tree, |t| t.delete(key))??;
         Ok(())
     }
 
-    pub fn rename_tree(&mut self, from: &str, to: &str) -> Result<(), DataStoreError> {
+    pub fn rename_tree(&self, from: &str, to: &str) -> Result<(), DataStoreError> {
         validate_tree_name(to)?;
-        if self.trees.contains_key(to) {
+        let mut trees = self.trees.write();
+        if trees.contains_key(to) {
             return Err(DataStoreError::TreeExists(to.to_owned()));
         }
-        let info = *self
-            .trees
+        let entry = trees
             .get(from)
+            .cloned()
             .ok_or_else(|| DataStoreError::TreeNotFound(from.to_owned()))?;
 
-        let mut cat = BTree::catalog(&mut self.pool);
-        cat.insert(to.as_bytes(), &info.encode())?;
-        cat.delete(from.as_bytes())?;
+        let info = *entry.write();
+        {
+            let _cat = self.catalog_lock.lock();
+            let mut cat = BTree::catalog(&self.pool);
+            cat.insert(to.as_bytes(), &info.encode())?;
+            cat.delete(from.as_bytes())?;
+        }
 
-        self.trees.remove(from);
-        self.trees.insert(to.to_owned(), info);
+        trees.remove(from);
+        trees.insert(to.to_owned(), entry);
         Ok(())
     }
 
-    pub fn drop_tree(&mut self, name: &str) -> Result<(), DataStoreError> {
-        let info = *self
-            .trees
-            .get(name)
-            .ok_or_else(|| DataStoreError::TreeNotFound(name.to_owned()))?;
+    pub fn drop_tree(&self, name: &str) -> Result<(), DataStoreError> {
+        let entry = {
+            let mut trees = self.trees.write();
+            trees
+                .remove(name)
+                .ok_or_else(|| DataStoreError::TreeNotFound(name.to_owned()))?
+        };
 
+        let info = entry.write();
         let pages = BTree::open(&self.pool, info.root).collect_pages()?;
-        BTree::catalog(&mut self.pool).delete(name.as_bytes())?;
-        self.trees.remove(name);
+        {
+            let _cat = self.catalog_lock.lock();
+            BTree::catalog(&self.pool).delete(name.as_bytes())?;
+        }
         for id in pages {
             self.pool.free(id)?;
         }
@@ -271,16 +322,14 @@ impl<S: PageStore> DataStore<S> {
 
 impl<S: PageStore> DataStore<S> {
     fn with_tree<R>(
-        &mut self,
+        &self,
         name: &str,
-        f: impl FnOnce(&mut BTree<&mut BufferPool<S>>) -> R,
+        f: impl FnOnce(&mut BTree<&BufferPool<S>>) -> R,
     ) -> Result<R, DataStoreError> {
-        let info = self
-            .trees
-            .get_mut(name)
-            .ok_or_else(|| DataStoreError::TreeNotFound(name.to_owned()))?;
+        let entry = self.tree_entry(name)?;
+        let mut info = entry.write();
 
-        let mut bt = BTree::open(&mut self.pool, info.root);
+        let mut bt = BTree::open(&self.pool, info.root);
         let out = f(&mut bt);
         let new_root = bt.root();
         drop(bt);
@@ -288,8 +337,64 @@ impl<S: PageStore> DataStore<S> {
         if new_root != info.root {
             info.root = new_root;
             let encoded = info.encode();
-            BTree::catalog(&mut self.pool).insert(name.as_bytes(), &encoded)?;
+            let _cat = self.catalog_lock.lock();
+            BTree::catalog(&self.pool).insert(name.as_bytes(), &encoded)?;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+    #[test]
+    fn concurrent_multi_tree_stress() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let store = Arc::new(DataStore::open(MemoryStore::new(), 2 * THREADS).unwrap());
+        const THREADS: usize = 120;
+        const OPS: u32 = 10_000;
+
+        for t in 0..THREADS {
+            store
+                .create_tree(&format!("t_{t}"), TreeKind::Table)
+                .unwrap();
+        }
+
+        thread::scope(|s| {
+            for t in 0..THREADS {
+                let store = Arc::clone(&store);
+                s.spawn(move || {
+                    let name = format!("t_{t}");
+                    for i in 0..OPS {
+                        let k = i.to_be_bytes();
+                        store.insert(&name, &k, &k).unwrap();
+                        if i % 5 == 0 {
+                            let peer = format!("t_{}", (t + 1) % THREADS);
+                            let _ = store.get_ref(&peer, &k).unwrap();
+                        }
+                    }
+                    for i in (0..OPS).step_by(2) {
+                        store.delete(&name, &i.to_be_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+
+        store.commit().unwrap();
+        for t in 0..THREADS {
+            let name = format!("t_{t}");
+            for i in 0..OPS {
+                let k = i.to_be_bytes();
+                let got = store.get(&name, &k).unwrap();
+                if i % 2 == 0 {
+                    assert_eq!(got, None);
+                } else {
+                    assert_eq!(got.as_deref(), Some(k.as_slice()));
+                }
+            }
+        }
     }
 }

@@ -29,7 +29,7 @@ use crate::page::{
     PageStore, PageType, RawPage,
 };
 use crate::pool::frame::{BufferFrame, FrameState, ParentSwip};
-pub(crate) use crate::pool::guard::{ExclusiveGuard, SharedGuard, ValueGuard};
+pub(crate) use crate::pool::guard::{ExclusiveGuard, SharedGuard, TreeValueGuard, ValueGuard};
 use crate::pool::swip::Swip;
 use hashbrown::HashMap;
 use parking_lot::Mutex;
@@ -89,6 +89,7 @@ pub struct BufferPool<S: PageStore> {
     frames: Box<[BufferFrame]>,
     root_cache: [AtomicU64; ROOT_CACHE_SIZE],
     state: Mutex<PoolState>,
+    freelist_lock: Mutex<()>,
 }
 
 impl<S: PageStore> BufferPool<S> {
@@ -149,6 +150,7 @@ impl<S: PageStore> BufferPool<S> {
                 hard_misses: 0,
                 evictions: 0,
             }),
+            freelist_lock: Mutex::new(()),
         };
 
         if init_catalog {
@@ -167,6 +169,7 @@ impl<S: PageStore> BufferPool<S> {
             !matches!(page_type, PageType::Free | PageType::Meta),
             "alloc of {page_type:?} is not allowed"
         );
+        let _fl = self.freelist_lock.lock();
         let header = PageHeader::new(page_type);
 
         let head = {
@@ -220,6 +223,9 @@ impl<S: PageStore> BufferPool<S> {
     pub fn free(&self, page_id: PageId) -> Result<(), BufferError> {
         assert_ne!(page_id, NULL_PAGE_ID, "cannot free NULL_PAGE_ID");
         assert_ne!(page_id, META_PAGE_ID, "cannot free the meta page");
+
+        let _fl = self.freelist_lock.lock();
+
         let (catalog_root, next_head) = {
             let st = self.state.lock();
             (st.meta.catalog_root, st.meta.freelist_head)
@@ -592,12 +598,20 @@ impl<S: PageStore> BufferPool<S> {
                 continue;
             }
 
-            if let Some(idx) = st.cool_table.remove(&page_id) {
+            if let Some(&idx) = st.cool_table.get(&page_id) {
                 let frame = &self.frames[idx];
-                unsafe {
-                    frame.set_state(FrameState::Hot);
-                    if let Some(p) = parent {
-                        *frame.parent.get() = Some(p);
+                if frame.state() == FrameState::Evicting {
+                    drop(st);
+                    Self::latch_frame(frame, exclusive);
+                    Self::unlock_frame(frame, exclusive);
+                    continue;
+                }
+
+                st.cool_table.remove(&page_id);
+                frame.set_state(FrameState::Hot);
+                if let Some(p) = parent {
+                    if unsafe { (*frame.parent.get()).is_none() } {
+                        unsafe { *frame.parent.get() = Some(p) };
                     }
                 }
                 st.hot_table.insert(page_id, idx);
@@ -605,9 +619,7 @@ impl<S: PageStore> BufferPool<S> {
                 drop(st);
 
                 Self::latch_frame(frame, exclusive);
-                if unsafe { frame.state() } == FrameState::Hot
-                    && unsafe { frame.page_id() } == page_id
-                {
+                if frame.state() == FrameState::Hot && frame.page_id() == page_id {
                     return Ok(frame);
                 }
                 Self::unlock_frame(frame, exclusive);
@@ -662,8 +674,7 @@ impl<S: PageStore> BufferPool<S> {
             }
 
             if !exclusive {
-                frame.latch.unlock_exclusive();
-                frame.latch.lock_shared();
+                frame.latch.downgrade();
                 if frame.state() != FrameState::Hot || frame.page_id() != page_id {
                     frame.latch.unlock_shared();
                     continue;
@@ -704,9 +715,9 @@ impl<S: PageStore> BufferPool<S> {
                 continue;
             }
 
-            let victim_pid = unsafe { victim.page_id() };
-            st.cool_table.remove(&victim_pid);
+            let victim_pid = victim.page_id();
             let is_dirty = victim.dirty.load(Ordering::Acquire);
+            victim.set_state(FrameState::Evicting);
             st.evictions += 1;
             drop(st);
 
@@ -715,7 +726,7 @@ impl<S: PageStore> BufferPool<S> {
                 data.update_checksum();
                 if let Err(err) = self.medium.write_page(victim_pid, data) {
                     let mut st = self.state.lock();
-                    st.cool_table.insert(victim_pid, victim_idx);
+                    victim.set_state(FrameState::Cool);
                     st.cool_queue.push_back(victim_idx);
                     drop(st);
                     victim.latch.unlock_exclusive();
@@ -724,11 +735,13 @@ impl<S: PageStore> BufferPool<S> {
                 victim.dirty.store(false, Ordering::Release);
             }
 
-            unsafe {
-                victim.set_page_id(NULL_PAGE_ID);
-                victim.set_state(FrameState::Free);
-                *victim.parent.get() = None;
+            {
+                let mut st = self.state.lock();
+                st.cool_table.remove(&victim_pid);
             }
+            victim.set_page_id(NULL_PAGE_ID);
+            victim.set_state(FrameState::Free);
+            unsafe { *victim.parent.get() = None };
             victim.latch.unlock_exclusive();
             return Ok(victim_idx);
         }

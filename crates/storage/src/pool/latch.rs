@@ -127,4 +127,12 @@ impl HybridLatch {
             .compare_exchange(s, next, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
     }
+
+    #[inline]
+    pub fn downgrade(&self) {
+        let s = self.state.load(Ordering::Relaxed);
+        debug_assert!((s & EXCL_BIT) != 0 && (s & READERS_MASK) == 0);
+        let next = ((s & !EXCL_BIT) + 1).wrapping_add(VERSION_INC);
+        self.state.store(next, Ordering::Release);
+    }
 }

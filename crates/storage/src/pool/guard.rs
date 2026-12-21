@@ -19,8 +19,10 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+use crate::datastore::TreeInfo;
 use crate::page::{PageId, RawPage};
 use crate::pool::frame::BufferFrame;
+use parking_lot::{ArcRwLockReadGuard, RawRwLock};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::Ordering;
 
@@ -131,5 +133,18 @@ impl Deref for ValueGuard<'_> {
     #[inline]
     fn deref(&self) -> &[u8] {
         &self.guard[self.range.clone()]
+    }
+}
+
+pub struct TreeValueGuard<'a> {
+    pub(crate) inner: ValueGuard<'a>,
+    pub(crate) _tree_lock: ArcRwLockReadGuard<RawRwLock, TreeInfo>,
+}
+
+impl Deref for TreeValueGuard<'_> {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.inner
     }
 }
