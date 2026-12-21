@@ -309,24 +309,48 @@ impl<S: PageStore> BufferPool<S> {
     }
 
     pub fn commit(&self) -> Result<(), BufferError> {
+        const COMMIT_BATCH: usize = 64;
+
         let mut child_patches: HashMap<usize, Vec<(usize, PageId)>> = HashMap::new();
         {
             let _st = self.state.lock();
             for f in self.frames.iter() {
-                if unsafe { f.state() } == FrameState::Hot {
+                if f.state() == FrameState::Hot {
                     if let Some(p) = unsafe { *f.parent.get() } {
-                        if self.frames[p.frame_idx].dirty.load(Ordering::Acquire) {
+                        if self.frames[p.frame_idx as usize]
+                            .dirty
+                            .load(Ordering::Acquire)
+                        {
                             child_patches
-                                .entry(p.frame_idx)
+                                .entry(p.frame_idx as usize)
                                 .or_default()
-                                .push((p.byte_offset, unsafe { f.page_id() }));
+                                .push((p.byte_offset as usize, f.page_id()));
                         }
                     }
                 }
             }
         }
 
-        let mut scratch = RawPage::new();
+        let mut batch: Vec<(PageId, RawPage)> = Vec::with_capacity(COMMIT_BATCH);
+        let mut flushed_frames: Vec<usize> = Vec::with_capacity(COMMIT_BATCH);
+
+        let flush_batch = |batch: &mut Vec<(PageId, RawPage)>,
+                           flushed: &mut Vec<usize>|
+         -> Result<(), BufferError> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            batch.sort_unstable_by_key(|&(pid, _)| pid);
+            let refs: Vec<(PageId, &RawPage)> = batch.iter().map(|(pid, p)| (*pid, p)).collect();
+            self.medium.write_pages(&refs)?;
+            for &idx in flushed.iter() {
+                self.frames[idx].dirty.store(false, Ordering::Release);
+            }
+            batch.clear();
+            flushed.clear();
+            Ok(())
+        };
+
         for f in self.frames.iter() {
             if !f.dirty.load(Ordering::Acquire) {
                 continue;
@@ -335,23 +359,24 @@ impl<S: PageStore> BufferPool<S> {
             if f.dirty.load(Ordering::Acquire) && f.state() != FrameState::Free {
                 let page_id = f.page_id();
                 let data = unsafe { &*f.data.get() };
-
-                scratch.copy_from_slice(&**data);
+                let mut copy = RawPage::new();
+                copy.copy_from_slice(&**data);
                 if let Some(patches) = child_patches.get(&f.index) {
                     for &(offset, child_pid) in patches {
-                        let _ = write_swip_raw(&mut scratch, offset, Swip::from_page_id(child_pid));
+                        let _ = write_swip_raw(&mut copy, offset, Swip::from_page_id(child_pid));
                     }
                 }
-                scratch.update_checksum();
-
-                if let Err(e) = self.medium.write_page(page_id, &scratch) {
-                    f.latch.unlock_shared();
-                    return Err(e.into());
-                }
-                f.dirty.store(false, Ordering::Release);
+                copy.update_checksum();
+                batch.push((page_id, copy));
+                flushed_frames.push(f.index);
             }
             f.latch.unlock_shared();
+
+            if batch.len() >= COMMIT_BATCH {
+                flush_batch(&mut batch, &mut flushed_frames)?;
+            }
         }
+        flush_batch(&mut batch, &mut flushed_frames)?;
 
         {
             let mut st = self.state.lock();
@@ -654,67 +679,125 @@ impl<S: PageStore> BufferPool<S> {
     }
 
     fn acquire_free_frame(&self) -> Result<usize, BufferError> {
+        const MAX_EVICT_BATCH: usize = 32;
+
+        struct Victim {
+            idx: usize,
+            genn: u64,
+            pid: PageId,
+            dirty: bool,
+        }
+
         loop {
-            let mut st = self.state.lock();
-            if let Some(idx) = st.free_frames.pop() {
-                if st.cool_table.len() < st.cool_target && !st.hot_table.is_empty() {
-                    let _ = self.cool_one_locked(&mut st);
-                }
-                return Ok(idx);
-            }
+            let mut batch: Vec<Victim> = Vec::with_capacity(MAX_EVICT_BATCH);
+            let mut contended = false;
 
-            while st.cool_table.len() < st.cool_target {
-                if !self.cool_one_locked(&mut st) {
-                    break;
-                }
-            }
-
-            let Some((victim_idx, expected_gen)) = st.cool_queue.pop_front() else {
-                return Err(BufferError::NoFreeFrames);
-            };
-            let victim = &self.frames[victim_idx];
-
-            if victim.state() != FrameState::Cool
-                || victim.cool_gen.load(Ordering::Relaxed) != expected_gen
             {
-                continue;
-            }
-            if !victim.latch.try_lock_exclusive() {
-                st.cool_queue.push_back((victim_idx, expected_gen));
-                drop(st);
-                std::thread::yield_now();
-                continue;
-            }
+                let mut st = self.state.lock();
+                if let Some(idx) = st.free_frames.pop() {
+                    if st.cool_table.len() < st.cool_target && !st.hot_table.is_empty() {
+                        let _ = self.cool_one_locked(&mut st);
+                    }
+                    return Ok(idx);
+                }
 
-            let victim_pid = victim.page_id();
-            let is_dirty = victim.dirty.load(Ordering::Acquire);
-            victim.set_state(FrameState::Evicting);
-            st.evictions += 1;
-            drop(st);
+                while st.cool_table.len() < st.cool_target {
+                    if !self.cool_one_locked(&mut st) {
+                        break;
+                    }
+                }
 
-            if is_dirty {
-                let data = unsafe { &mut *victim.data.get() };
-                data.update_checksum();
-                if let Err(err) = self.medium.write_page(victim_pid, data) {
-                    let mut st = self.state.lock();
-                    victim.set_state(FrameState::Cool);
-                    st.cool_queue.push_back((victim_idx, expected_gen));
+                let batch_target = st.cool_target.min(MAX_EVICT_BATCH).max(1);
+                while batch.len() < batch_target {
+                    let Some((victim_idx, expected_gen)) = st.cool_queue.pop_front() else {
+                        break;
+                    };
+                    let victim = &self.frames[victim_idx];
+
+                    if victim.state() != FrameState::Cool
+                        || victim.cool_gen.load(Ordering::Relaxed) != expected_gen
+                    {
+                        continue;
+                    }
+                    if !victim.latch.try_lock_exclusive() {
+                        st.cool_queue.push_back((victim_idx, expected_gen));
+                        contended = batch.is_empty();
+                        break;
+                    }
+
+                    let pid = victim.page_id();
+                    let dirty = victim.dirty.load(Ordering::Acquire);
+                    victim.set_state(FrameState::Evicting);
+                    st.evictions += 1;
+                    batch.push(Victim {
+                        idx: victim_idx,
+                        genn: expected_gen,
+                        pid,
+                        dirty,
+                    });
+                }
+
+                if batch.is_empty() {
+                    if !contended && st.cool_queue.is_empty() && st.cool_table.is_empty() {
+                        return Err(BufferError::NoFreeFrames);
+                    }
                     drop(st);
-                    victim.latch.unlock_exclusive();
+                    if contended {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
+            }
+
+            let mut dirty_pages: Vec<(PageId, &RawPage)> = Vec::with_capacity(batch.len());
+            for v in &batch {
+                if v.dirty {
+                    let data = unsafe { &mut *self.frames[v.idx].data.get() };
+                    data.update_checksum();
+                    dirty_pages.push((v.pid, &*data));
+                }
+            }
+
+            if !dirty_pages.is_empty() {
+                dirty_pages.sort_unstable_by_key(|&(pid, _)| pid);
+                if let Err(err) = self.medium.write_pages(&dirty_pages) {
+                    let mut st = self.state.lock();
+                    for v in &batch {
+                        let frame = &self.frames[v.idx];
+                        frame.set_state(FrameState::Cool);
+                        st.cool_queue.push_back((v.idx, v.genn));
+                    }
+                    drop(st);
+                    for v in &batch {
+                        self.frames[v.idx].latch.unlock_exclusive();
+                    }
                     return Err(err.into());
                 }
-                victim.dirty.store(false, Ordering::Release);
+                for v in &batch {
+                    if v.dirty {
+                        self.frames[v.idx].dirty.store(false, Ordering::Release);
+                    }
+                }
             }
 
             {
                 let mut st = self.state.lock();
-                st.cool_table.remove(&victim_pid);
+                for v in &batch {
+                    st.cool_table.remove(&v.pid);
+                    let frame = &self.frames[v.idx];
+                    frame.set_page_id(NULL_PAGE_ID);
+                    frame.set_state(FrameState::Free);
+                    unsafe { *frame.parent.get() = None };
+                }
+                for v in &batch[1..] {
+                    st.free_frames.push(v.idx);
+                }
             }
-            victim.set_page_id(NULL_PAGE_ID);
-            victim.set_state(FrameState::Free);
-            unsafe { *victim.parent.get() = None };
-            victim.latch.unlock_exclusive();
-            return Ok(victim_idx);
+
+            for v in &batch {
+                self.frames[v.idx].latch.unlock_exclusive();
+            }
+            return Ok(batch[0].idx);
         }
     }
 

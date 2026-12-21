@@ -102,6 +102,20 @@ impl PageStore for MemoryStore {
     fn sync(&self) -> io::Result<()> {
         Ok(())
     }
+
+    fn write_pages(&self, pages: &[(PageId, &RawPage)]) -> io::Result<()> {
+        let mut dst_pages = self.pages.write();
+        for &(page_id, buf) in pages {
+            let dst = dst_pages.get_mut(page_id as usize).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("write out of bounds: page {page_id}"),
+                )
+            })?;
+            dst.copy_from_slice(&**buf);
+        }
+        Ok(())
+    }
 }
 
 pub struct DiskStore {
@@ -222,5 +236,96 @@ impl PageStore for DiskStore {
             }
         }
         self.file.sync_data()
+    }
+
+    fn write_pages(&self, pages: &[(PageId, &RawPage)]) -> io::Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+
+            const MAX_IOV: usize = 64;
+            let fd = self.file.as_raw_fd();
+            let mut i = 0;
+
+            while i < pages.len() {
+                let start_pid = pages[i].0;
+                let start_offset = self.check_bounds(start_pid)?;
+
+                let mut iovs = [libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 0,
+                }; MAX_IOV];
+                let mut count = 0usize;
+
+                while i + count < pages.len() && count < MAX_IOV {
+                    let (pid, buf) = pages[i + count];
+                    if count > 0 && pid != start_pid + count as u64 {
+                        break;
+                    }
+                    self.check_bounds(pid)?;
+                    iovs[count] = libc::iovec {
+                        iov_base: buf.as_ptr() as *mut libc::c_void,
+                        iov_len: PAGE_SIZE,
+                    };
+                    count += 1;
+                }
+
+                let mut iov_idx = 0usize;
+                let mut cur_offset = start_offset;
+                while iov_idx < count {
+                    let n = unsafe {
+                        libc::pwritev(
+                            fd,
+                            iovs[iov_idx..count].as_ptr(),
+                            (count - iov_idx) as libc::c_int,
+                            cur_offset as libc::off_t,
+                        )
+                    };
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "pwritev wrote 0 bytes",
+                        ));
+                    }
+
+                    let mut remaining = n as usize;
+                    cur_offset += remaining as u64;
+                    while remaining > 0 && iov_idx < count {
+                        let len = iovs[iov_idx].iov_len;
+                        if remaining >= len {
+                            remaining -= len;
+                            iov_idx += 1;
+                        } else {
+                            iovs[iov_idx].iov_base =
+                                unsafe { iovs[iov_idx].iov_base.add(remaining) };
+                            iovs[iov_idx].iov_len = len - remaining;
+                            remaining = 0;
+                        }
+                    }
+                }
+
+                i += count;
+            }
+            Ok(())
+        }
+
+        #[cfg(not(unix))]
+        {
+            for &(pid, buf) in pages {
+                self.write_page(pid, buf)?;
+            }
+            Ok(())
+        }
     }
 }
