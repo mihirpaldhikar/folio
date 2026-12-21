@@ -24,6 +24,9 @@ use crate::pool::latch::HybridLatch;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+const WATT_ACCESS_LEN: usize = 8;
+const WATT_WRITE_LEN: usize = 4;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameState {
@@ -39,15 +42,24 @@ pub(crate) struct ParentSwip {
     pub byte_offset: usize,
 }
 
+#[repr(C, align(64))]
 pub struct BufferFrame {
-    pub(crate) index: usize,
     pub(crate) latch: HybridLatch,
-    pub(crate) data: UnsafeCell<RawPage>,
-    pub(crate) dirty: AtomicBool,
-    pub(crate) swizzled_children: AtomicU32,
     pub(crate) page_id: AtomicU64,
+    pub(crate) cool_gen: AtomicU64,
+    pub(crate) index: usize,
+    pub(crate) swizzled_children: AtomicU32,
+    pub(crate) last_access: AtomicU32,
+    pub(crate) last_write: AtomicU32,
     pub(crate) state: AtomicU8,
+    pub(crate) dirty: AtomicBool,
+    pub(crate) access_head: AtomicU8,
+    pub(crate) write_head: AtomicU8,
+    _pad: [u8; 16],
+    pub(crate) access_log: [AtomicU32; WATT_ACCESS_LEN],
+    pub(crate) write_log: [AtomicU32; WATT_WRITE_LEN],
     pub(crate) parent: UnsafeCell<Option<ParentSwip>>,
+    pub(crate) data: UnsafeCell<RawPage>,
 }
 
 // SAFETY: BufferFrame.data is guarded by HybridLatch
@@ -57,14 +69,22 @@ unsafe impl Sync for BufferFrame {}
 impl BufferFrame {
     pub(crate) fn new(index: usize) -> Self {
         Self {
-            index,
             latch: HybridLatch::new(),
-            data: UnsafeCell::new(RawPage::new()),
-            dirty: AtomicBool::new(false),
-            swizzled_children: AtomicU32::new(0),
             page_id: AtomicU64::new(NULL_PAGE_ID),
+            cool_gen: AtomicU64::new(0),
+            index,
+            swizzled_children: AtomicU32::new(0),
+            last_access: AtomicU32::new(0),
+            last_write: AtomicU32::new(0),
             state: AtomicU8::new(FrameState::Free as u8),
+            dirty: AtomicBool::new(false),
+            access_head: AtomicU8::new(0),
+            write_head: AtomicU8::new(0),
+            _pad: [0; 16],
+            access_log: [const { AtomicU32::new(0) }; WATT_ACCESS_LEN],
+            write_log: [const { AtomicU32::new(0) }; WATT_WRITE_LEN],
             parent: UnsafeCell::new(None),
+            data: UnsafeCell::new(RawPage::new()),
         }
     }
 
@@ -101,5 +121,98 @@ impl BufferFrame {
     #[inline]
     pub(crate) fn set_page_id(&self, id: PageId) {
         self.page_id.store(id, Ordering::Release);
+    }
+
+    pub(crate) fn watt_reset(&self, now: u32, is_write: bool) {
+        self.last_access.store(now, Ordering::Relaxed);
+        self.access_head.store(1, Ordering::Relaxed);
+        self.access_log[0].store(now, Ordering::Relaxed);
+        for slot in &self.access_log[1..] {
+            slot.store(0, Ordering::Relaxed);
+        }
+
+        if is_write {
+            self.last_write.store(now, Ordering::Relaxed);
+            self.write_head.store(1, Ordering::Relaxed);
+            self.write_log[0].store(now, Ordering::Relaxed);
+            for slot in &self.write_log[1..] {
+                slot.store(0, Ordering::Relaxed);
+            }
+        } else {
+            self.last_write.store(0, Ordering::Relaxed);
+            self.write_head.store(0, Ordering::Relaxed);
+            for slot in &self.write_log {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn last_access(&self) -> u32 {
+        self.last_access.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn track_access(&self, now: u32) {
+        let last = self.last_access.load(Ordering::Relaxed);
+        if last == now {
+            return;
+        }
+        if self
+            .last_access
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let idx =
+                (self.access_head.fetch_add(1, Ordering::Relaxed) as usize) & (WATT_ACCESS_LEN - 1);
+            self.access_log[idx].store(now, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn track_write(&self, now: u32) {
+        self.track_access(now);
+        let last = self.last_write.load(Ordering::Relaxed);
+        if last == now {
+            return;
+        }
+        if self
+            .last_write
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let idx =
+                (self.write_head.fetch_add(1, Ordering::Relaxed) as usize) & (WATT_WRITE_LEN - 1);
+            self.write_log[idx].store(now, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn page_value(&self, now: u32, write_weight: f32) -> f32 {
+        let pv_access = Self::max_subfrequency(&self.access_log, &self.access_head, now);
+        if write_weight == 0.0 {
+            return pv_access;
+        }
+        let pv_write = Self::max_subfrequency(&self.write_log, &self.write_head, now);
+        pv_access + write_weight * pv_write
+    }
+
+    #[inline]
+    fn max_subfrequency<const N: usize>(log: &[AtomicU32; N], head: &AtomicU8, now: u32) -> f32 {
+        let h = head.load(Ordering::Relaxed) as usize;
+        let mut best = 0.0f32;
+        for i in 1..=N {
+            let idx = h.wrapping_sub(i) & (N - 1);
+            let ts = log[idx].load(Ordering::Relaxed);
+            if ts == 0 {
+                break;
+            }
+            let dt = now.wrapping_sub(ts).max(1) as f32;
+            let sf = (i as f32) / dt;
+            if sf > best {
+                best = sf;
+            }
+        }
+        best
     }
 }

@@ -36,10 +36,29 @@ use parking_lot::Mutex;
 use rustc_hash::FxHasher;
 use std::collections::VecDeque;
 use std::hash::BuildHasherDefault;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const ROOT_CACHE_SIZE: usize = 64;
+
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BufferError {
@@ -72,14 +91,26 @@ struct PoolState {
     free_frames: Vec<usize>,
     hot_table: HashMap<PageId, usize, BuildHasherDefault<FxHasher>>,
     cool_table: HashMap<PageId, usize, BuildHasherDefault<FxHasher>>,
-    cool_queue: VecDeque<usize>,
-    clock_hand: usize,
+    cool_queue: VecDeque<(usize, u64)>,
     cool_target: usize,
     meta: MetaData,
     meta_dirty: bool,
     soft_hits: u64,
     hard_misses: u64,
     evictions: u64,
+    rng_state: u64,
+}
+
+impl PoolState {
+    #[inline]
+    fn rng_next(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
 }
 
 /// Buffer pool manages the pages and keeps track of the freelist.
@@ -87,20 +118,36 @@ struct PoolState {
 pub struct BufferPool<S: PageStore> {
     medium: S,
     frames: Box<[BufferFrame]>,
-    root_cache: [AtomicU64; ROOT_CACHE_SIZE],
-    state: Mutex<PoolState>,
-    freelist_lock: Mutex<()>,
+    watt_tick_interval: u64,
+    write_weight: f32,
+    watt_clock: CachePadded<AtomicU32>,
+    root_cache: CachePadded<[AtomicU64; ROOT_CACHE_SIZE]>,
+    watt_ops: CachePadded<AtomicU64>,
+    state: CachePadded<Mutex<PoolState>>,
+    freelist_lock: CachePadded<Mutex<()>>,
 }
 
 impl<S: PageStore> BufferPool<S> {
     pub fn open(store: S, capacity: usize) -> Result<Self, BufferError> {
+        Self::open_with_write_weight(store, capacity, 2.0)
+    }
+
+    pub fn open_with_write_weight(
+        store: S,
+        capacity: usize,
+        write_weight: f32,
+    ) -> Result<Self, BufferError> {
         assert!(
             capacity >= 4,
             "buffer pool capacity must be at least 4 frames"
         );
+        assert!(
+            write_weight >= 0.0 && write_weight.is_finite(),
+            "write_weight must be finite and non-negative"
+        );
 
         let frames: Box<[BufferFrame]> = (0..capacity).map(BufferFrame::new).collect();
-        let cool_target = (capacity / 5).max(1);
+        let cool_target = (capacity / 20).clamp(1, 64);
 
         let existing_pages = store.page_count();
         let (meta, meta_dirty, init_catalog) = if existing_pages == 0 {
@@ -130,9 +177,14 @@ impl<S: PageStore> BufferPool<S> {
         let pool = Self {
             medium: store,
             frames,
-            root_cache: [const { AtomicU64::new(0) }; ROOT_CACHE_SIZE],
-            state: Mutex::new(PoolState {
+            watt_tick_interval: (capacity as u64 / 8).max(1),
+            write_weight,
+            watt_clock: CachePadded(AtomicU32::new(1)),
+            root_cache: CachePadded([const { AtomicU64::new(0) }; ROOT_CACHE_SIZE]),
+            watt_ops: CachePadded(AtomicU64::new(0)),
+            state: CachePadded(Mutex::new(PoolState {
                 free_frames,
+                rng_state: 0x9E37_79B9_7F4A_7C15,
                 hot_table: HashMap::with_capacity_and_hasher(
                     capacity,
                     BuildHasherDefault::default(),
@@ -142,15 +194,14 @@ impl<S: PageStore> BufferPool<S> {
                     BuildHasherDefault::default(),
                 ),
                 cool_queue: VecDeque::with_capacity(cool_target * 2),
-                clock_hand: 0,
                 cool_target,
                 meta,
                 meta_dirty,
                 soft_hits: 0,
                 hard_misses: 0,
                 evictions: 0,
-            }),
-            freelist_lock: Mutex::new(()),
+            })),
+            freelist_lock: CachePadded(Mutex::new(())),
         };
 
         if init_catalog {
@@ -364,12 +415,12 @@ impl<S: PageStore> BufferPool<S> {
 
 impl<S: PageStore> BufferPool<S> {
     pub(crate) fn pin_shared(&self, page_id: PageId) -> Result<SharedGuard<'_>, BufferError> {
-        let frame = self.fetch_frame(page_id, None)?;
+        let frame = self.fetch_frame(page_id)?;
         Ok(SharedGuard { frame })
     }
 
     pub(crate) fn pin_exclusive(&self, page_id: PageId) -> Result<ExclusiveGuard<'_>, BufferError> {
-        let frame = self.fetch_frame_exclusive(page_id, None)?;
+        let frame = self.fetch_frame_exclusive(page_id)?;
         Ok(ExclusiveGuard { frame })
     }
 
@@ -392,55 +443,21 @@ impl<S: PageStore> BufferPool<S> {
 }
 
 impl<S: PageStore> BufferPool<S> {
-    fn resolve_swip_shared(
-        &self,
-        parent: &SharedGuard<'_>,
-        byte_offset: usize,
-    ) -> Result<SharedGuard<'_>, BufferError> {
-        let swip = read_swip(parent, byte_offset)?;
-
-        if let Some(frame_ptr) = swip.as_frame() {
-            let frame = unsafe { frame_ptr.as_ref() };
-            frame.latch.lock_shared();
-            return Ok(SharedGuard { frame });
-        }
-
-        let page_id = swip.as_page_id().expect("non-swizzled swip has page_id");
-        self.pin_shared(page_id)
+    #[inline]
+    fn watt_now(&self) -> u32 {
+        self.watt_clock.load(Ordering::Relaxed)
     }
 
-    fn resolve_swip_exclusive(
-        &self,
-        parent: &mut ExclusiveGuard<'_>,
-        byte_offset: usize,
-    ) -> Result<ExclusiveGuard<'_>, BufferError> {
-        let swip = read_swip(parent, byte_offset)?;
-
-        if let Some(frame_ptr) = swip.as_frame() {
-            let frame = unsafe { frame_ptr.as_ref() };
-            frame.latch.lock_exclusive();
-            return Ok(ExclusiveGuard { frame });
+    #[inline]
+    fn watt_tick(&self) {
+        let n = self.watt_ops.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % self.watt_tick_interval == 0 {
+            let _ = self
+                .watt_clock
+                .try_update(Ordering::Release, Ordering::Relaxed, |c| {
+                    Some(if c == u32::MAX { 1 } else { c + 1 })
+                });
         }
-
-        let page_id = swip.as_page_id().expect("non-swizzled swip has page_id");
-        let parent_link = ParentSwip {
-            frame_idx: parent.frame_index(),
-            byte_offset,
-        };
-        let frame = self.fetch_frame_exclusive(page_id, Some(parent_link))?;
-
-        let ptr = NonNull::from(frame);
-        write_swip_raw(
-            unsafe { &mut *parent.frame.data.get() },
-            byte_offset,
-            Swip::from_frame(ptr),
-        )?;
-        parent
-            .frame
-            .swizzled_children
-            .fetch_add(1, Ordering::AcqRel);
-
-        Ok(ExclusiveGuard { frame })
     }
 
     pub(crate) fn unswizzle_child(
@@ -468,42 +485,6 @@ impl<S: PageStore> BufferPool<S> {
             .fetch_sub(1, Ordering::AcqRel);
         Ok(child_page_id)
     }
-
-    fn relocate_swip(
-        &self,
-        new_parent: &mut ExclusiveGuard<'_>,
-        new_byte_offset: usize,
-    ) -> Result<(), BufferError> {
-        let swip = read_swip(new_parent, new_byte_offset)?;
-        if let Some(frame_ptr) = swip.as_frame() {
-            let child = unsafe { frame_ptr.as_ref() };
-            let _guard = self.state.lock();
-            let old_parent = unsafe { *child.parent.get() };
-            if let Some(old) = old_parent {
-                if old.frame_idx != new_parent.frame_index() {
-                    self.frames[old.frame_idx]
-                        .swizzled_children
-                        .fetch_sub(1, Ordering::AcqRel);
-                    new_parent
-                        .frame
-                        .swizzled_children
-                        .fetch_add(1, Ordering::AcqRel);
-                }
-            } else {
-                new_parent
-                    .frame
-                    .swizzled_children
-                    .fetch_add(1, Ordering::AcqRel);
-            }
-            unsafe {
-                *child.parent.get() = Some(ParentSwip {
-                    frame_idx: new_parent.frame_index(),
-                    byte_offset: new_byte_offset,
-                });
-            }
-        }
-        Ok(())
-    }
 }
 
 impl<S: PageStore> BufferPool<S> {
@@ -527,20 +508,12 @@ impl<S: PageStore> BufferPool<S> {
 }
 
 impl<S: PageStore> BufferPool<S> {
-    fn fetch_frame(
-        &self,
-        page_id: PageId,
-        parent: Option<ParentSwip>,
-    ) -> Result<&BufferFrame, BufferError> {
-        self.fetch_frame_inner(page_id, parent, false)
+    fn fetch_frame(&self, page_id: PageId) -> Result<&BufferFrame, BufferError> {
+        self.fetch_frame_inner(page_id, false)
     }
 
-    fn fetch_frame_exclusive(
-        &self,
-        page_id: PageId,
-        parent: Option<ParentSwip>,
-    ) -> Result<&BufferFrame, BufferError> {
-        self.fetch_frame_inner(page_id, parent, true)
+    fn fetch_frame_exclusive(&self, page_id: PageId) -> Result<&BufferFrame, BufferError> {
+        self.fetch_frame_inner(page_id, true)
     }
 
     fn pin_exclusive_new(&self, page_id: PageId) -> Result<ExclusiveGuard<'_>, BufferError> {
@@ -548,13 +521,14 @@ impl<S: PageStore> BufferPool<S> {
         let frame = &self.frames[frame_idx];
         frame.latch.lock_exclusive();
 
+        self.watt_tick();
+        frame.watt_reset(self.watt_now(), true);
+
         {
             let mut st = self.state.lock();
-            unsafe {
-                frame.set_page_id(page_id);
-                frame.set_state(FrameState::Hot);
-                *frame.parent.get() = None;
-            }
+            frame.set_page_id(page_id);
+            frame.set_state(FrameState::Hot);
+            unsafe { *frame.parent.get() = None };
             frame.dirty.store(true, Ordering::Release);
             frame.swizzled_children.store(0, Ordering::Release);
             st.hot_table.insert(page_id, frame_idx);
@@ -566,7 +540,6 @@ impl<S: PageStore> BufferPool<S> {
     fn fetch_frame_inner(
         &self,
         page_id: PageId,
-        parent: Option<ParentSwip>,
         exclusive: bool,
     ) -> Result<&BufferFrame, BufferError> {
         debug_assert_ne!(
@@ -582,16 +555,15 @@ impl<S: PageStore> BufferPool<S> {
 
             if let Some(&idx) = st.hot_table.get(&page_id) {
                 let frame = &self.frames[idx];
-                if let Some(p) = parent {
-                    if unsafe { (*frame.parent.get()).is_none() } {
-                        unsafe { *frame.parent.get() = Some(p) };
-                    }
-                }
                 drop(st);
                 Self::latch_frame(frame, exclusive);
-                if unsafe { frame.state() } == FrameState::Hot
-                    && unsafe { frame.page_id() } == page_id
-                {
+                if frame.state() == FrameState::Hot && frame.page_id() == page_id {
+                    let now = self.watt_now();
+                    if exclusive {
+                        frame.track_write(now);
+                    } else {
+                        frame.track_access(now);
+                    }
                     return Ok(frame);
                 }
                 Self::unlock_frame(frame, exclusive);
@@ -609,17 +581,19 @@ impl<S: PageStore> BufferPool<S> {
 
                 st.cool_table.remove(&page_id);
                 frame.set_state(FrameState::Hot);
-                if let Some(p) = parent {
-                    if unsafe { (*frame.parent.get()).is_none() } {
-                        unsafe { *frame.parent.get() = Some(p) };
-                    }
-                }
+                frame.cool_gen.fetch_add(1, Ordering::Relaxed);
                 st.hot_table.insert(page_id, idx);
                 st.soft_hits += 1;
                 drop(st);
 
                 Self::latch_frame(frame, exclusive);
                 if frame.state() == FrameState::Hot && frame.page_id() == page_id {
+                    let now = self.watt_now();
+                    if exclusive {
+                        frame.track_write(now);
+                    } else {
+                        frame.track_access(now);
+                    }
                     return Ok(frame);
                 }
                 Self::unlock_frame(frame, exclusive);
@@ -642,11 +616,9 @@ impl<S: PageStore> BufferPool<S> {
                     continue;
                 }
 
-                unsafe {
-                    frame.set_page_id(page_id);
-                    frame.set_state(FrameState::Hot);
-                    *frame.parent.get() = parent;
-                }
+                frame.set_page_id(page_id);
+                frame.set_state(FrameState::Hot);
+                unsafe { *frame.parent.get() = None };
                 frame.dirty.store(false, Ordering::Release);
                 frame.swizzled_children.store(0, Ordering::Release);
                 st.hot_table.insert(page_id, idx);
@@ -662,23 +634,20 @@ impl<S: PageStore> BufferPool<S> {
             if let Err(err) = read_res {
                 let mut st = self.state.lock();
                 st.hot_table.remove(&page_id);
-                unsafe {
-                    frame.set_page_id(NULL_PAGE_ID);
-                    frame.set_state(FrameState::Free);
-                    *frame.parent.get() = None;
-                }
+                frame.set_page_id(NULL_PAGE_ID);
+                frame.set_state(FrameState::Free);
+                unsafe { *frame.parent.get() = None };
                 st.free_frames.push(idx);
                 drop(st);
                 frame.latch.unlock_exclusive();
-                return Err(err.into());
+                return Err(err);
             }
+
+            self.watt_tick();
+            frame.watt_reset(self.watt_now(), exclusive);
 
             if !exclusive {
                 frame.latch.downgrade();
-                if frame.state() != FrameState::Hot || frame.page_id() != page_id {
-                    frame.latch.unlock_shared();
-                    continue;
-                }
             }
             return Ok(frame);
         }
@@ -688,28 +657,30 @@ impl<S: PageStore> BufferPool<S> {
         loop {
             let mut st = self.state.lock();
             if let Some(idx) = st.free_frames.pop() {
-                if st.cool_queue.len() < st.cool_target && !st.hot_table.is_empty() {
+                if st.cool_table.len() < st.cool_target && !st.hot_table.is_empty() {
                     let _ = self.cool_one_locked(&mut st);
                 }
                 return Ok(idx);
             }
 
-            while st.cool_queue.len() < st.cool_target {
+            while st.cool_table.len() < st.cool_target {
                 if !self.cool_one_locked(&mut st) {
                     break;
                 }
             }
 
-            let Some(victim_idx) = st.cool_queue.pop_front() else {
+            let Some((victim_idx, expected_gen)) = st.cool_queue.pop_front() else {
                 return Err(BufferError::NoFreeFrames);
             };
             let victim = &self.frames[victim_idx];
 
-            if unsafe { victim.state() } != FrameState::Cool {
+            if victim.state() != FrameState::Cool
+                || victim.cool_gen.load(Ordering::Relaxed) != expected_gen
+            {
                 continue;
             }
             if !victim.latch.try_lock_exclusive() {
-                st.cool_queue.push_back(victim_idx);
+                st.cool_queue.push_back((victim_idx, expected_gen));
                 drop(st);
                 std::thread::yield_now();
                 continue;
@@ -727,7 +698,7 @@ impl<S: PageStore> BufferPool<S> {
                 if let Err(err) = self.medium.write_page(victim_pid, data) {
                     let mut st = self.state.lock();
                     victim.set_state(FrameState::Cool);
-                    st.cool_queue.push_back(victim_idx);
+                    st.cool_queue.push_back((victim_idx, expected_gen));
                     drop(st);
                     victim.latch.unlock_exclusive();
                     return Err(err.into());
@@ -748,64 +719,103 @@ impl<S: PageStore> BufferPool<S> {
     }
 
     fn cool_one_locked(&self, st: &mut PoolState) -> bool {
+        const WATT_SAMPLE_SIZE: usize = 16;
+
         let len = self.frames.len();
-        for _ in 0..(len * 2) {
-            let idx = st.clock_hand;
-            st.clock_hand = (st.clock_hand + 1) % len;
+        let max_probes = len.min(WATT_SAMPLE_SIZE * 4).max(16);
+        let now = self.watt_now();
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_pv = f32::INFINITY;
+        let mut sampled = 0usize;
+
+        for _ in 0..max_probes {
+            let idx = (st.rng_next() as usize) % len;
             let frame = &self.frames[idx];
 
-            if unsafe { frame.state() } != FrameState::Hot {
+            if frame.state() != FrameState::Hot {
                 continue;
             }
             if frame.swizzled_children.load(Ordering::Acquire) > 0 {
                 continue;
             }
-            if !frame.latch.try_lock_exclusive() {
-                continue;
+
+            let pv = frame.page_value(now, self.write_weight);
+            sampled += 1;
+            if pv < best_pv {
+                best_pv = pv;
+                best_idx = Some(idx);
             }
-
-            if unsafe { frame.state() } != FrameState::Hot
-                || frame.swizzled_children.load(Ordering::Acquire) > 0
-            {
-                frame.latch.unlock_exclusive();
-                continue;
+            if sampled >= WATT_SAMPLE_SIZE {
+                break;
             }
+        }
 
-            let pid = unsafe { frame.page_id() };
-
-            if let Some(p) = unsafe { *frame.parent.get() } {
-                let parent_frame = &self.frames[p.frame_idx];
-                if !parent_frame.latch.try_lock_exclusive() {
-                    frame.latch.unlock_exclusive();
-                    continue;
-                }
-                if parent_frame.state() == FrameState::Hot {
-                    let parent_data = unsafe { &mut *parent_frame.data.get() };
-                    let expected = Swip::from_frame(NonNull::from(frame));
-                    if let Ok(cur) = read_swip(parent_data, p.byte_offset) {
-                        if cur == expected {
-                            let _ =
-                                write_swip_raw(parent_data, p.byte_offset, Swip::from_page_id(pid));
-                            parent_frame
-                                .swizzled_children
-                                .fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                }
-                parent_frame.latch.unlock_exclusive();
-                unsafe { *frame.parent.get() = None };
+        if let Some(idx) = best_idx {
+            if self.try_cool_frame_locked(st, idx) {
+                return true;
             }
+        }
 
-            st.hot_table.remove(&pid);
-            self.invalidate_root_cache(pid, frame);
-            frame.set_state(FrameState::Cool);
-            st.cool_table.insert(pid, idx);
-            st.cool_queue.push_back(idx);
-
-            frame.latch.unlock_exclusive();
-            return true;
+        let start = (st.rng_next() as usize) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if self.try_cool_frame_locked(st, idx) {
+                return true;
+            }
         }
         false
+    }
+
+    fn try_cool_frame_locked(&self, st: &mut PoolState, idx: usize) -> bool {
+        let frame = &self.frames[idx];
+        if frame.state() != FrameState::Hot {
+            return false;
+        }
+        if frame.swizzled_children.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        if !frame.latch.try_lock_exclusive() {
+            return false;
+        }
+        if frame.state() != FrameState::Hot || frame.swizzled_children.load(Ordering::Acquire) > 0 {
+            frame.latch.unlock_exclusive();
+            return false;
+        }
+
+        let pid = frame.page_id();
+
+        if let Some(p) = unsafe { *frame.parent.get() } {
+            let parent_frame = &self.frames[p.frame_idx];
+            if !parent_frame.latch.try_lock_exclusive() {
+                frame.latch.unlock_exclusive();
+                return false;
+            }
+            if parent_frame.state() == FrameState::Hot {
+                let parent_data = unsafe { &mut *parent_frame.data.get() };
+                let expected = Swip::from_frame(NonNull::from(frame));
+                if let Ok(cur) = read_swip(parent_data, p.byte_offset) {
+                    if cur == expected {
+                        let _ = write_swip_raw(parent_data, p.byte_offset, Swip::from_page_id(pid));
+                        parent_frame
+                            .swizzled_children
+                            .fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+            parent_frame.latch.unlock_exclusive();
+            unsafe { *frame.parent.get() = None };
+        }
+
+        self.invalidate_root_cache(pid, frame);
+        st.hot_table.remove(&pid);
+        frame.set_state(FrameState::Cool);
+        let genn = frame.cool_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        st.cool_table.insert(pid, idx);
+        st.cool_queue.push_back((idx, genn));
+
+        frame.latch.unlock_exclusive();
+        true
     }
 
     fn detach_from_parent(&self, frame: &BufferFrame) {
@@ -842,6 +852,7 @@ impl<P: PageStore> BufferPool<P> {
             let child = unsafe { frame_ptr.as_ref() };
             child.latch.lock_shared();
             drop(parent);
+            child.track_access(self.watt_now());
             return Ok(SharedGuard { frame: child });
         }
 
@@ -850,7 +861,7 @@ impl<P: PageStore> BufferPool<P> {
         let parent_pid = parent.page_id();
         drop(parent);
 
-        let child = self.fetch_frame(child_pid, None)?;
+        let child = self.fetch_frame(child_pid)?;
 
         {
             let _st = self.state.lock();
@@ -902,6 +913,7 @@ impl<S: PageStore> BufferPool<S> {
                 let frame = unsafe { ptr.as_ref() };
                 frame.latch.lock_shared();
                 if frame.state() == FrameState::Hot && frame.page_id() == root_id {
+                    frame.track_access(self.watt_now());
                     return Ok(SharedGuard { frame });
                 }
                 frame.latch.unlock_shared();

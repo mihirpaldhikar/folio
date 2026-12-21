@@ -183,7 +183,10 @@ impl<S: PageStore> DataStore<S> {
     }
 
     pub fn get(&self, tree: &str, key: &[u8]) -> Result<Option<Vec<u8>>, DataStoreError> {
-        let entry = self.tree_entry(tree)?;
+        let trees = self.trees.read();
+        let entry = trees
+            .get(tree)
+            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
         let info = entry.read();
         Ok(BTree::get_in(&self.pool, info.root, key)?)
     }
@@ -210,7 +213,10 @@ impl<S: PageStore> DataStore<S> {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>, DataStoreError> {
-        let entry = self.tree_entry(tree)?;
+        let trees = self.trees.read();
+        let entry = trees
+            .get(tree)
+            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
         let info = entry.read();
         Ok(BTree::get_guard_in(&self.pool, info.root, key)?.map(|v| f(&v)))
     }
@@ -326,7 +332,10 @@ impl<S: PageStore> DataStore<S> {
         name: &str,
         f: impl FnOnce(&mut BTree<&BufferPool<S>>) -> R,
     ) -> Result<R, DataStoreError> {
-        let entry = self.tree_entry(name)?;
+        let trees = self.trees.read();
+        let entry = trees
+            .get(name)
+            .ok_or_else(|| DataStoreError::TreeNotFound(name.to_owned()))?;
         let mut info = entry.write();
 
         let mut bt = BTree::open(&self.pool, info.root);

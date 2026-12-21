@@ -29,7 +29,7 @@ use storage::{DataStore, MemoryStore, TreeKind};
 const TREE: &str = "bench";
 
 fn new_store() -> DataStore<MemoryStore> {
-    let mut store = DataStore::open(MemoryStore::new(), 1024).unwrap();
+    let store = DataStore::open(MemoryStore::new(), 2048).unwrap();
     store.create_tree(TREE, TreeKind::Table).unwrap();
     store
 }
@@ -138,11 +138,10 @@ fn bench_insert(c: &mut Criterion) {
     group.bench_function("hashed_20k", |b| {
         b.iter_batched(
             new_store,
-            |mut store| {
+            |store| {
                 for k in &rand_keys {
                     store.insert(TREE, black_box(k), black_box(k)).unwrap();
                 }
-                black_box(store);
             },
             BatchSize::LargeInput,
         );

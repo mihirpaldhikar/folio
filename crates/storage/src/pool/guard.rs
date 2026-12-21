@@ -62,6 +62,7 @@ impl<'a> SharedGuard<'a> {
     pub fn try_upgrade(self) -> Result<ExclusiveGuard<'a>, Self> {
         if self.frame.latch.try_upgrade() {
             let frame = self.frame;
+            frame.track_write(frame.last_access());
             std::mem::forget(self);
             Ok(ExclusiveGuard { frame })
         } else {
