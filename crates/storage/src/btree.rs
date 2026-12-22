@@ -1140,7 +1140,7 @@ fn unswizzle_internal<S: PageStore>(
         return Ok(());
     }
     let slot_count = InternalPage::open(&**guard)?.slot_count();
-    for pos in 0..=slot_count {
+    for pos in (0..=slot_count).rev() {
         if guard.swizzled_children() == 0 {
             break;
         }
