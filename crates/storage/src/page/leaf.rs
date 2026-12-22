@@ -20,7 +20,8 @@
  * SOFTWARE.
  */
 use crate::page::{
-    PAGE_HEADER_SIZE, PAGE_SIZE, PageError, PageHeader, PageType, RawPage, SLOT_SIZE,
+    OVERFLOW_REF_SIZE, OverflowRef, PAGE_HEADER_SIZE, PAGE_SIZE, PageError, PageHeader, PageType,
+    RawPage, SLOT_SIZE,
 };
 use crate::pod::Pod;
 use crate::{HasKeyHead, branchless_binary_search};
@@ -29,12 +30,12 @@ use std::ops::{Deref, DerefMut};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct LeafSlot {
-    key_head: u64, // 8 bytes
-    offset: u16,   // 2 bytes
-    key_len: u16,  // 2 bytes
-    val_len: u16,  // 2 bytes
-    flags: u8,     // 1 byte
-    _reserved: u8, // 1 byte
+    key_head: u64,        // 8 bytes
+    offset: u16,          // 2 bytes
+    key_len: u16,         // 2 bytes
+    val_len: u16,         // 2 bytes
+    pub(crate) flags: u8, // 1 byte
+    _reserved: u8,        // 1 byte
 }
 
 const _: () = {
@@ -59,6 +60,7 @@ impl HasKeyHead for LeafSlot {
 
 impl LeafSlot {
     const FLAG_TOMBSTONE: u8 = 1 << 0;
+    pub(crate) const FLAG_OVERFLOW: u8 = 1 << 1;
 
     pub(crate) fn is_tombstone(&self) -> bool {
         self.flags & LeafSlot::FLAG_TOMBSTONE != 0
@@ -71,6 +73,20 @@ impl LeafSlot {
     #[inline(always)]
     pub(crate) fn unmark_tombstone(&mut self) {
         self.flags &= !LeafSlot::FLAG_TOMBSTONE;
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_overflow(&self) -> bool {
+        self.flags & LeafSlot::FLAG_OVERFLOW != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_overflow(&mut self, is_overflow: bool) {
+        if is_overflow {
+            self.flags |= LeafSlot::FLAG_OVERFLOW;
+        } else {
+            self.flags &= !LeafSlot::FLAG_OVERFLOW;
+        }
     }
 
     #[inline(always)]
@@ -182,6 +198,30 @@ impl<'a> LeafPage<&'a RawPage> {
             return None;
         }
         Some(slot.val_range())
+    }
+
+    #[inline]
+    pub(crate) fn entry_at_with_flags(&self, idx: usize) -> Option<(&'a [u8], &'a [u8], bool)> {
+        let slot = *self.read_slot(idx);
+        if slot.is_tombstone() {
+            return None;
+        }
+        let page: &'a RawPage = self.0;
+        Some((
+            &page[slot.key_range()],
+            &page[slot.val_range()],
+            slot.is_overflow(),
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn val_entry_of(&self, key: &[u8]) -> Option<(std::ops::Range<usize>, bool)> {
+        let idx = self.binary_search(key).ok()?;
+        let slot = *self.read_slot(idx);
+        if slot.is_tombstone() {
+            return None;
+        }
+        Some((slot.val_range(), slot.is_overflow()))
     }
 }
 
@@ -339,7 +379,12 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
         h.live_bytes = 0;
     }
 
-    pub(crate) fn append(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
+    pub(crate) fn append_with_flags(
+        &mut self,
+        key: &[u8],
+        val: &[u8],
+        flags: u8,
+    ) -> Result<(), PageError> {
         let needed = SLOT_SIZE + key.len() + val.len();
         if self.free_space() < needed {
             return Err(PageError::PageFull);
@@ -363,12 +408,16 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                 offset: offset as u16,
                 key_len: key.len() as u16,
                 val_len: val.len() as u16,
-                flags: 0,
+                flags,
                 _reserved: 0,
             },
         );
         self.adjust_live(needed, 0);
         Ok(())
+    }
+
+    pub(crate) fn append(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
+        self.append_with_flags(key, val, 0)
     }
 
     pub(crate) fn split_off<Q>(&mut self, at: usize, right: &mut LeafPage<Q, CAPACITY>)
@@ -388,7 +437,7 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
             }
             moved_live += SLOT_SIZE + slot.payload_len();
             right
-                .append(self.key_at(i), self.val_at(i))
+                .append_with_flags(self.key_at(i), self.val_at(i), slot.flags)
                 .expect("half a page always fits in an empty page");
         }
 
@@ -400,7 +449,21 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
     }
 
     pub(crate) fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), PageError> {
-        if key.len() > Self::MAX_KEY_SIZE || val.len() > Self::MAX_INLINE_VAL_SIZE {
+        self.insert_entry(key, val, false).map(|_| ())
+    }
+
+    pub(crate) fn insert_entry(
+        &mut self,
+        key: &[u8],
+        val: &[u8],
+        is_overflow: bool,
+    ) -> Result<Option<OverflowRef>, PageError> {
+        if key.len() > Self::MAX_KEY_SIZE {
+            return Err(PageError::EntryTooLarge);
+        }
+        if is_overflow {
+            debug_assert_eq!(val.len(), OVERFLOW_REF_SIZE);
+        } else if val.len() > Self::MAX_INLINE_VAL_SIZE {
             return Err(PageError::EntryTooLarge);
         }
 
@@ -410,14 +473,17 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
             Ok(mut idx) => {
                 let old = *self.read_slot(idx);
                 let was_tombstone = old.is_tombstone();
+                let old_ovf = if !was_tombstone && old.is_overflow() {
+                    Some(OverflowRef::from_bytes(&self[old.val_range()])?)
+                } else {
+                    None
+                };
 
                 let (add, sub) = if was_tombstone {
-                    (SLOT_SIZE + key.len() + val.len(), 0)
+                    (SLOT_SIZE + payload_len, 0)
                 } else {
                     (val.len(), old.val_len as usize)
                 };
-
-                self.adjust_live(add, sub);
 
                 if val.len() <= old.val_len as usize {
                     let start = old.offset as usize + old.key_len as usize;
@@ -426,18 +492,19 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                     let slot = self.slot_mut(idx);
                     slot.val_len = val.len() as u16;
                     slot.unmark_tombstone();
+                    slot.set_overflow(is_overflow);
 
                     if was_tombstone {
                         self.header_mut().tombstone_count -= 1;
                     }
-                    return Ok(());
+                    self.adjust_live(add, sub);
+                    return Ok(old_ovf);
                 }
 
                 if self.free_space() < payload_len {
                     self.compact();
-
                     if was_tombstone {
-                        return self.insert(key, val);
+                        return self.insert_entry(key, val, is_overflow);
                     }
                     if self.free_space() < payload_len {
                         return Err(PageError::PageFull);
@@ -453,11 +520,13 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                 slot.offset = offset as u16;
                 slot.val_len = val.len() as u16;
                 slot.unmark_tombstone();
+                slot.set_overflow(is_overflow);
 
                 if was_tombstone {
                     self.header_mut().tombstone_count -= 1;
                 }
-                Ok(())
+                self.adjust_live(add, sub);
+                Ok(old_ovf)
             }
             Err(mut idx) => {
                 let needed = SLOT_SIZE + payload_len;
@@ -492,12 +561,16 @@ impl<P: DerefMut<Target = RawPage<CAPACITY>>, const CAPACITY: usize> LeafPage<P,
                         offset: offset as u16,
                         key_len: key.len() as u16,
                         val_len: val.len() as u16,
-                        flags: 0,
+                        flags: if is_overflow {
+                            LeafSlot::FLAG_OVERFLOW
+                        } else {
+                            0
+                        },
                         _reserved: 0,
                     },
                 );
                 self.adjust_live(needed, 0);
-                Ok(())
+                Ok(None)
             }
         }
     }

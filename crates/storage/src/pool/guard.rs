@@ -123,9 +123,12 @@ impl ExclusiveGuard<'_> {
     }
 }
 
-pub struct ValueGuard<'a> {
-    pub(crate) guard: SharedGuard<'a>,
-    pub(crate) range: std::ops::Range<usize>,
+pub enum ValueGuard<'a> {
+    Inline {
+        guard: SharedGuard<'a>,
+        range: std::ops::Range<usize>,
+    },
+    Overflow(Vec<u8>),
 }
 
 impl Deref for ValueGuard<'_> {
@@ -133,7 +136,10 @@ impl Deref for ValueGuard<'_> {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        &self.guard[self.range.clone()]
+        match self {
+            ValueGuard::Inline { guard, range } => &guard[range.clone()],
+            ValueGuard::Overflow(buf) => buf.as_slice(),
+        }
     }
 }
 

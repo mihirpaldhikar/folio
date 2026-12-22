@@ -19,7 +19,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-use crate::btree::BTreeError;
+use crate::btree::{BTreeError, ValueReaderInner};
 use crate::page::{MAX_KEY_SIZE, META_PAGE_ID, MetaData, PageError, PageId, PageStore, PageType};
 use crate::pod::Pod;
 use crate::pool::TreeValueGuard;
@@ -28,12 +28,45 @@ use hashbrown::{HashMap, HashSet};
 use parking_lot::{ArcRwLockReadGuard, Mutex, RawRwLock, RwLock};
 use rustc_hash::FxHasher;
 use std::hash::BuildHasherDefault;
+use std::io;
 use std::ops::{RangeBounds, RangeFull};
 use std::sync::Arc;
 
 const MAX_TREE_NAME: usize = 255;
 const _: () = assert!(MAX_TREE_NAME <= MAX_KEY_SIZE);
 const TREE_INFO_SIZE: usize = 24;
+
+pub struct ValueReader<'a, S: PageStore> {
+    inner: ValueReaderInner<'a, S>,
+    _tree_lock: ArcRwLockReadGuard<RawRwLock, TreeInfo>,
+}
+
+impl<S: PageStore> ValueReader<'_, S> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.len() == 0
+    }
+
+    #[inline]
+    pub fn for_each_chunk(
+        &mut self,
+        f: impl FnMut(&[u8]) -> Result<(), BTreeError>,
+    ) -> Result<(), BTreeError> {
+        self.inner.for_each_chunk(f)
+    }
+}
+
+impl<S: PageStore> io::Read for ValueReader<'_, S> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +254,36 @@ impl<S: PageStore> DataStore<S> {
         Ok(BTree::get_guard_in(&self.pool, info.root, key)?.map(|v| f(&v)))
     }
 
+    pub fn get_into(
+        &self,
+        tree: &str,
+        key: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, DataStoreError> {
+        let trees = self.trees.read();
+        let entry = trees
+            .get(tree)
+            .ok_or_else(|| DataStoreError::TreeNotFound(tree.to_owned()))?;
+        let info = entry.read();
+        Ok(BTree::get_into_in(&self.pool, info.root, key, dst)?)
+    }
+
+    pub fn get_reader(
+        &self,
+        tree: &str,
+        key: &[u8],
+    ) -> Result<Option<ValueReader<'_, S>>, DataStoreError> {
+        let entry = self.tree_entry(tree)?;
+        let tree_lock = RwLock::read_arc(&entry);
+        let root = tree_lock.root;
+        Ok(
+            BTree::get_reader_in(&self.pool, root, key)?.map(|inner| ValueReader {
+                inner,
+                _tree_lock: tree_lock,
+            }),
+        )
+    }
+
     pub fn scan<K, R>(&self, tree: &str, range: R) -> Result<TreeIter<'_, S, K, R>, DataStoreError>
     where
         K: AsRef<[u8]> + ?Sized,
@@ -405,5 +468,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overflow_250mb_memory_medium() {
+        const SIZE: usize = 250 * 1024 * 1024;
+        const TREE: &str = "blobs";
+        const KEY: &[u8] = b"blob_250mb";
+
+        #[inline]
+        fn pattern(i: usize) -> u8 {
+            ((i.wrapping_mul(31)) ^ (i >> 13)) as u8
+        }
+
+        let store = DataStore::open(MemoryStore::new(), 256).unwrap();
+        store.create_tree(TREE, TreeKind::Table).unwrap();
+
+        {
+            let val: Vec<u8> = (0..SIZE).map(pattern).collect();
+            store.insert(TREE, KEY, &val).unwrap();
+        }
+
+        let total_pages = store.pool.page_count();
+        assert!(
+            total_pages > 60_000,
+            "expected >60k overflow pages, got {total_pages}"
+        );
+
+        {
+            let mut reader = store
+                .get_reader(TREE, KEY)
+                .unwrap()
+                .expect("key must exist");
+            assert_eq!(reader.len(), SIZE);
+
+            let mut offset = 0usize;
+            reader
+                .for_each_chunk(|chunk| {
+                    for &b in chunk {
+                        if b != pattern(offset) {
+                            panic!(
+                                "corruption at byte {offset}: got {b}, expected {}",
+                                pattern(offset)
+                            );
+                        }
+                        offset += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(offset, SIZE);
+        }
+
+        store.delete(TREE, KEY).unwrap();
+        assert_eq!(store.get(TREE, KEY).unwrap(), None);
+        assert!(
+            store.pool.metadata().freelist_count > 60_000,
+            "overflow pages were leaked on delete"
+        );
     }
 }

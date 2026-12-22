@@ -23,13 +23,15 @@ mod header;
 mod internal;
 mod leaf;
 mod meta;
+mod overflow;
 mod store;
 
 use crate::pod::Pod;
 pub(crate) use header::PageHeader;
 pub(crate) use internal::InternalPage;
-pub(crate) use leaf::LeafPage;
+pub(crate) use leaf::{LeafPage, LeafSlot};
 pub(crate) use meta::{MetaData, MetaPage};
+pub(crate) use overflow::{OVERFLOW_REF_SIZE, OverflowPage, OverflowRef};
 use std::ops::{Deref, DerefMut};
 pub use store::{DiskStore, MemoryStore, PageStore};
 
@@ -145,6 +147,8 @@ pub enum PageType {
     Free = 2,
     /// Meta page holds the metadata
     Meta = 3,
+    /// Overflow page holds data that doesn't fit in the available space
+    Overflow = 4,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +186,7 @@ impl TryFrom<u8> for PageType {
             1 => Ok(PageType::Leaf),
             2 => Ok(PageType::Free),
             3 => Ok(PageType::Meta),
+            4 => Ok(PageType::Overflow),
             _ => Err(PageError::InvalidPageType),
         }
     }
@@ -191,6 +196,7 @@ pub(crate) enum Page<P> {
     Leaf(LeafPage<P>),
     Internal(InternalPage<P>),
     Meta(MetaPage<P>),
+    Overflow(OverflowPage<P>),
 }
 
 impl<P: Deref<Target = RawPage>> Page<P> {
@@ -200,6 +206,7 @@ impl<P: Deref<Target = RawPage>> Page<P> {
             PageType::Leaf => Ok(Page::Leaf(LeafPage(raw))),
             PageType::Internal => Ok(Page::Internal(InternalPage(raw))),
             PageType::Meta => Ok(Page::Meta(MetaPage(raw))),
+            PageType::Overflow => Ok(Page::Overflow(OverflowPage(raw))),
             PageType::Free => Err(PageError::InvalidPageType),
         }
     }
@@ -209,21 +216,32 @@ impl<P> Page<P> {
     pub(crate) fn into_leaf(self) -> Result<LeafPage<P>, PageError> {
         match self {
             Page::Leaf(leaf) => Ok(leaf),
-            Page::Internal(_) | Page::Meta(_) => Err(PageError::InvalidPageType),
+            Page::Internal(_) | Page::Meta(_) | Page::Overflow(_) => {
+                Err(PageError::InvalidPageType)
+            }
         }
     }
 
     pub(crate) fn into_internal(self) -> Result<InternalPage<P>, PageError> {
         match self {
             Page::Internal(internal) => Ok(internal),
-            Page::Leaf(_) | Page::Meta(_) => Err(PageError::InvalidPageType),
+            Page::Leaf(_) | Page::Meta(_) | Page::Overflow(_) => Err(PageError::InvalidPageType),
         }
     }
 
     pub(crate) fn into_meta(self) -> Result<MetaPage<P>, PageError> {
         match self {
             Page::Meta(meta) => Ok(meta),
-            Page::Leaf(_) | Page::Internal(_) => Err(PageError::InvalidPageType),
+            Page::Leaf(_) | Page::Internal(_) | Page::Overflow(_) => {
+                Err(PageError::InvalidPageType)
+            }
+        }
+    }
+
+    pub(crate) fn into_overflow(self) -> Result<OverflowPage<P>, PageError> {
+        match self {
+            Page::Overflow(meta) => Ok(meta),
+            Page::Leaf(_) | Page::Internal(_) | Page::Meta(_) => Err(PageError::InvalidPageType),
         }
     }
 }

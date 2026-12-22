@@ -20,12 +20,13 @@
  * SOFTWARE.
  */
 use crate::page::{
-    InternalPage, LeafPage, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, META_PAGE_ID, MIN_FILL,
-    NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError, PageHeader, PageId, PageStore,
-    PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
+    InternalPage, LeafPage, LeafSlot, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, META_PAGE_ID,
+    MIN_FILL, NULL_PAGE_ID, OverflowPage, OverflowRef, PAGE_HEADER_SIZE, PAGE_SIZE, Page,
+    PageError, PageHeader, PageId, PageStore, PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
 };
 use crate::pool::{BufferError, BufferPool, ExclusiveGuard, SharedGuard, ValueGuard};
 use std::collections::VecDeque;
+use std::io;
 use std::marker::PhantomData;
 use std::ops::{Bound, Deref, RangeBounds};
 use std::range::RangeFull;
@@ -83,6 +84,156 @@ pub enum BTreeError {
     BufferPool(#[from] BufferError),
 }
 
+pub(crate) enum ValueReaderInner<'a, S: PageStore> {
+    Inline {
+        guard: SharedGuard<'a>,
+        range: std::ops::Range<usize>,
+        pos: usize,
+    },
+    Overflow {
+        pool: &'a BufferPool<S>,
+        total_len: usize,
+        remaining: usize,
+        next_page: PageId,
+        cur_guard: Option<SharedGuard<'a>>,
+        pos_in_page: usize,
+        page_valid_len: usize,
+        limit: u64,
+        hops: u64,
+    },
+}
+
+impl<'a, S: PageStore> ValueReaderInner<'a, S> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Inline { range, .. } => range.len(),
+            Self::Overflow { total_len, .. } => *total_len,
+        }
+    }
+
+    pub fn for_each_chunk(
+        &mut self,
+        mut f: impl FnMut(&[u8]) -> Result<(), BTreeError>,
+    ) -> Result<(), BTreeError> {
+        match self {
+            Self::Inline { guard, range, pos } => {
+                if *pos < range.len() {
+                    f(&guard[range.start + *pos..range.end])?;
+                    *pos = range.len();
+                }
+                Ok(())
+            }
+            Self::Overflow {
+                pool,
+                remaining,
+                next_page,
+                cur_guard,
+                pos_in_page,
+                page_valid_len,
+                limit,
+                hops,
+                ..
+            } => {
+                if let Some(g) = cur_guard.take() {
+                    if *pos_in_page < *page_valid_len {
+                        f(&g[PAGE_HEADER_SIZE + *pos_in_page..PAGE_HEADER_SIZE + *page_valid_len])?;
+                        *pos_in_page = *page_valid_len;
+                    }
+                }
+
+                while *remaining > 0 {
+                    *hops += 1;
+                    if *next_page == NULL_PAGE_ID || *next_page >= *limit || *hops > *limit {
+                        return Err(BTreeError::Page(PageError::CorruptedPage));
+                    }
+                    let guard = pool.pin_shared(*next_page)?;
+                    let page = OverflowPage::open(&*guard)?;
+                    let take = (*remaining).min(OverflowPage::<&RawPage>::USABLE);
+                    f(page.payload(take))?;
+                    *remaining -= take;
+                    *next_page = page.header().next_page;
+                }
+
+                if *next_page != NULL_PAGE_ID {
+                    return Err(BTreeError::Page(PageError::CorruptedPage));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl<S: PageStore> io::Read for ValueReaderInner<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Inline { guard, range, pos } => {
+                let avail = &guard[range.start + *pos..range.end];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                *pos += n;
+                Ok(n)
+            }
+            Self::Overflow {
+                pool,
+                remaining,
+                next_page,
+                cur_guard,
+                pos_in_page,
+                page_valid_len,
+                limit,
+                hops,
+                ..
+            } => {
+                let mut written = 0usize;
+                while written < buf.len() {
+                    if *pos_in_page == *page_valid_len {
+                        *cur_guard = None;
+                        if *remaining == 0 {
+                            if *next_page != NULL_PAGE_ID {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "corrupted overflow chain tail",
+                                ));
+                            }
+                            break;
+                        }
+                        *hops += 1;
+                        if *next_page == NULL_PAGE_ID || *next_page >= *limit || *hops > *limit {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "corrupted overflow chain",
+                            ));
+                        }
+                        let guard = pool
+                            .pin_shared(*next_page)
+                            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                        let page = OverflowPage::open(&*guard)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        let take = (*remaining).min(OverflowPage::<&RawPage>::USABLE);
+                        *next_page = page.header().next_page;
+                        *remaining -= take;
+                        *pos_in_page = 0;
+                        *page_valid_len = take;
+                        *cur_guard = Some(guard);
+                    }
+
+                    let g = cur_guard.as_ref().unwrap();
+                    let n = (*page_valid_len - *pos_in_page).min(buf.len() - written);
+                    buf[written..written + n].copy_from_slice(
+                        &g[PAGE_HEADER_SIZE + *pos_in_page..PAGE_HEADER_SIZE + *pos_in_page + n],
+                    );
+                    *pos_in_page += n;
+                    written += n;
+                }
+                Ok(written)
+            }
+        }
+    }
+}
+
 pub(crate) enum RootLocation {
     Catalog,
     Tree(PageId),
@@ -118,12 +269,19 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
         let mut guard = pool.pin_root_shared(root)?;
         loop {
             let offset = match Page::open(&*guard)? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Meta(_) | Page::Overflow(_) => {
+                    return Err(BTreeError::Page(PageError::InvalidPageType));
+                }
                 Page::Leaf(leaf) => {
-                    let Some(range) = leaf.val_range_of(key) else {
+                    let Some((range, is_ovf)) = leaf.val_entry_of(key) else {
                         return Ok(None);
                     };
-                    return Ok(Some(ValueGuard { guard, range }));
+                    if !is_ovf {
+                        return Ok(Some(ValueGuard::Inline { guard, range }));
+                    }
+                    let ovf = OverflowRef::from_bytes(&guard[range])?;
+                    drop(guard);
+                    return Ok(Some(ValueGuard::Overflow(read_overflow_chain(pool, ovf)?)));
                 }
                 Page::Internal(internal) => internal.lookup_child_offset(key),
             };
@@ -171,7 +329,9 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
             }
 
             let offset = match Page::open(&*guard)? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Meta(_) | Page::Overflow(_) => {
+                    return Err(BTreeError::Page(PageError::InvalidPageType));
+                }
                 Page::Internal(internal) => match range.start_bound() {
                     Bound::Included(k) | Bound::Excluded(k) => {
                         internal.lookup_child_offset(k.as_ref())
@@ -207,6 +367,68 @@ impl<'a, S: PageStore> BTree<&'a BufferPool<S>> {
         };
         iter.drain_leaf(guard, slot_idx)?;
         Ok(iter)
+    }
+
+    pub(crate) fn get_reader_in(
+        pool: &'a BufferPool<S>,
+        root: PageId,
+        key: &[u8],
+    ) -> Result<Option<ValueReaderInner<'a, S>>, BTreeError> {
+        let mut guard = pool.pin_root_shared(root)?;
+        loop {
+            let offset = match Page::open(&*guard)? {
+                Page::Meta(_) | Page::Overflow(_) => {
+                    return Err(BTreeError::Page(PageError::InvalidPageType));
+                }
+                Page::Leaf(leaf) => {
+                    let Some((range, is_ovf)) = leaf.val_entry_of(key) else {
+                        return Ok(None);
+                    };
+                    if !is_ovf {
+                        return Ok(Some(ValueReaderInner::Inline {
+                            guard,
+                            range,
+                            pos: 0,
+                        }));
+                    }
+                    let ovf = OverflowRef::from_bytes(&guard[range])?;
+                    drop(guard);
+                    let total_len = usize::try_from(ovf.total_len)
+                        .map_err(|_| BTreeError::Page(PageError::CorruptedPage))?;
+                    return Ok(Some(ValueReaderInner::Overflow {
+                        pool,
+                        total_len,
+                        remaining: total_len,
+                        next_page: ovf.head,
+                        cur_guard: None,
+                        pos_in_page: 0,
+                        page_valid_len: 0,
+                        limit: pool.page_count(),
+                        hops: 0,
+                    }));
+                }
+                Page::Internal(internal) => internal.lookup_child_offset(key),
+            };
+            guard = pool.resolve_swip(guard, offset)?;
+        }
+    }
+
+    pub(crate) fn get_into_in(
+        pool: &'a BufferPool<S>,
+        root: PageId,
+        key: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, BTreeError> {
+        dst.clear();
+        let Some(mut reader) = Self::get_reader_in(pool, root, key)? else {
+            return Ok(false);
+        };
+        dst.reserve(reader.len());
+        reader.for_each_chunk(|chunk| {
+            dst.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(true)
     }
 }
 
@@ -245,10 +467,23 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             }
             out.push(id);
             let guard = self.pool.pin_shared(id)?;
-            if let Page::Internal(node) = Page::open(&*guard)? {
-                stack.push(self.pool.swip_page_id(node.leftmost_child()));
-                for i in 0..node.slot_count() {
-                    stack.push(self.pool.swip_page_id(node.child_at(i)));
+            match Page::open(&*guard)? {
+                Page::Leaf(leaf) => {
+                    for slot in leaf.slots() {
+                        if !slot.is_tombstone() && slot.is_overflow() {
+                            let ovf = OverflowRef::from_bytes(&guard[slot.val_range()])?;
+                            collect_overflow_chain(&*self.pool, ovf.head, &mut out)?;
+                        }
+                    }
+                }
+                Page::Internal(node) => {
+                    stack.push(self.pool.swip_page_id(node.leftmost_child()));
+                    for i in 0..node.slot_count() {
+                        stack.push(self.pool.swip_page_id(node.child_at(i)));
+                    }
+                }
+                _ => {
+                    unimplemented!()
                 }
             }
         }
@@ -263,91 +498,126 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
     }
 
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), BTreeError> {
-        if key.len() > MAX_KEY_SIZE || val.len() > MAX_INLINE_VAL_SIZE {
+        if key.len() > MAX_KEY_SIZE {
             return Err(BTreeError::Page(PageError::EntryTooLarge));
         }
 
-        let mut path = [NULL_PAGE_ID; MAX_DEPTH];
-        let mut depth = 0usize;
-
-        let (curr, insert_res) = {
-            let mut guard = self.pool.pin_root_shared(self.root())?;
-            loop {
-                if depth >= MAX_DEPTH {
-                    return Err(BTreeError::Page(PageError::CorruptedPage));
-                }
-                let offset = match Page::open(&*guard)? {
-                    Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
-                    Page::Internal(internal) => {
-                        path[depth] = guard.page_id();
-                        depth += 1;
-                        internal.lookup_child_offset(key)
-                    }
-                    Page::Leaf(_) => break,
-                };
-                guard = self.pool.resolve_swip(guard, offset)?;
-            }
-
-            let curr = guard.page_id();
-            let mut leaf_guard = match guard.try_upgrade() {
-                Ok(g) => g,
-                Err(g) => {
-                    drop(g);
-                    self.pool.pin_exclusive(curr)?
-                }
-            };
-            let mut leaf = Page::open(&mut *leaf_guard)?.into_leaf()?;
-            (curr, leaf.insert(key, val))
+        let is_overflow = val.len() > MAX_INLINE_VAL_SIZE;
+        let mut uncommitted_ovf = if is_overflow {
+            Some(write_overflow_chain(&*self.pool, val)?)
+        } else {
+            None
+        };
+        let ovf_bytes = uncommitted_ovf.map(OverflowRef::to_bytes);
+        let stored_val: &[u8] = match &ovf_bytes {
+            Some(b) => b.as_slice(),
+            None => val,
         };
 
-        match insert_res {
-            Ok(()) => return Ok(()),
-            Err(PageError::PageFull) => {}
-            Err(e) => return Err(BTreeError::Page(e)),
-        }
+        let res: Result<(), BTreeError> = (|| {
+            let mut path = [NULL_PAGE_ID; MAX_DEPTH];
+            let mut depth = 0usize;
 
-        let mut carry = Some(self.split_leaf(curr, key, val)?);
-        while let Some((separator_key, right_id)) = carry.take() {
-            let parent_id = depth.checked_sub(1).map(|d| {
-                depth = d;
-                path[d]
-            });
-
-            match parent_id {
-                None => {
-                    let old_root = self.root();
-                    let new_root = self.pool.alloc(PageType::Internal)?;
-                    {
-                        let mut root_guard = self.pool.pin_exclusive(new_root)?;
-                        let mut root_page = InternalPage::open(&mut *root_guard)?;
-                        root_page.set_leftmost_child(old_root);
-                        root_page
-                            .insert(&separator_key, right_id)
-                            .expect("fresh root always fits one key");
+            let (curr, insert_res) = {
+                let mut guard = self.pool.pin_root_shared(self.root())?;
+                loop {
+                    if depth >= MAX_DEPTH {
+                        return Err(BTreeError::Page(PageError::CorruptedPage));
                     }
-                    self.set_root(new_root);
-                }
-                Some(parent_id) => {
-                    let insert_res = {
-                        let mut parent_guard = self.pool.pin_exclusive(parent_id)?;
-                        unswizzle_internal(&*self.pool, &mut parent_guard)?;
-                        let mut parent = InternalPage::open(&mut *parent_guard)?;
-                        parent.insert(&separator_key, right_id)
-                    };
-
-                    match insert_res {
-                        Ok(()) => {}
-                        Err(PageError::PageFull) => {
-                            carry =
-                                Some(self.split_internal(parent_id, &separator_key, right_id)?);
+                    let offset = match Page::open(&*guard)? {
+                        Page::Meta(_) | Page::Overflow(_) => {
+                            return Err(BTreeError::Page(PageError::InvalidPageType));
                         }
-                        Err(e) => return Err(BTreeError::Page(e)),
+                        Page::Internal(internal) => {
+                            path[depth] = guard.page_id();
+                            depth += 1;
+                            internal.lookup_child_offset(key)
+                        }
+                        Page::Leaf(_) => break,
+                    };
+                    guard = self.pool.resolve_swip(guard, offset)?;
+                }
+
+                let curr = guard.page_id();
+                let mut leaf_guard = match guard.try_upgrade() {
+                    Ok(g) => g,
+                    Err(g) => {
+                        drop(g);
+                        self.pool.pin_exclusive(curr)?
+                    }
+                };
+                let mut leaf = Page::open(&mut *leaf_guard)?.into_leaf()?;
+                (curr, leaf.insert_entry(key, stored_val, is_overflow))
+            };
+
+            match insert_res {
+                Ok(old_ovf) => {
+                    uncommitted_ovf = None;
+                    if let Some(old) = old_ovf {
+                        free_overflow_chain(&*self.pool, old.head)?;
+                    }
+                    return Ok(());
+                }
+                Err(PageError::PageFull) => {}
+                Err(e) => return Err(BTreeError::Page(e)),
+            }
+
+            let split_out = self.split_leaf(curr, key, stored_val, is_overflow)?;
+            uncommitted_ovf = None;
+
+            let mut carry = Some(split_out);
+            while let Some((separator_key, right_id)) = carry.take() {
+                let parent_id = depth.checked_sub(1).map(|d| {
+                    depth = d;
+                    path[d]
+                });
+
+                match parent_id {
+                    None => {
+                        let old_root = self.root();
+                        let new_root = self.pool.alloc(PageType::Internal)?;
+                        {
+                            let mut root_guard = self.pool.pin_exclusive(new_root)?;
+                            let mut root_page = InternalPage::open(&mut *root_guard)?;
+                            root_page.set_leftmost_child(old_root);
+                            root_page
+                                .insert(&separator_key, right_id)
+                                .expect("fresh root always fits one key");
+                        }
+                        self.set_root(new_root);
+                    }
+                    Some(parent_id) => {
+                        let insert_res = {
+                            let mut parent_guard = self.pool.pin_exclusive(parent_id)?;
+                            unswizzle_internal(&*self.pool, &mut parent_guard)?;
+                            let mut parent = InternalPage::open(&mut *parent_guard)?;
+                            parent.insert(&separator_key, right_id)
+                        };
+
+                        match insert_res {
+                            Ok(()) => {}
+                            Err(PageError::PageFull) => {
+                                carry = Some(self.split_internal(
+                                    parent_id,
+                                    &separator_key,
+                                    right_id,
+                                )?);
+                            }
+                            Err(e) => return Err(BTreeError::Page(e)),
+                        }
                     }
                 }
             }
-        }
 
-        Ok(())
+            Ok(())
+        })();
+
+        if res.is_err() {
+            if let Some(ovf) = uncommitted_ovf {
+                let _ = free_overflow_chain(&*self.pool, ovf.head);
+            }
+        }
+        res
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<bool, BTreeError> {
@@ -358,14 +628,16 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
         let mut path = [(NULL_PAGE_ID, 0usize); MAX_DEPTH];
         let mut depth = 0usize;
 
-        let underfull = {
+        let (underfull, old_ovf) = {
             let mut guard = self.pool.pin_root_shared(self.root())?;
             let slot_idx = loop {
                 if depth >= MAX_DEPTH {
                     return Err(BTreeError::Page(PageError::CorruptedPage));
                 }
                 let offset = match Page::open(&*guard)? {
-                    Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                    Page::Meta(_) | Page::Overflow(_) => {
+                        return Err(BTreeError::Page(PageError::InvalidPageType));
+                    }
                     Page::Internal(internal) => {
                         let pos = internal.child_pos(key);
                         path[depth] = (guard.page_id(), pos);
@@ -389,11 +661,19 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
                 }
             };
             let mut leaf = LeafPage(&mut *leaf_guard);
+            let old_ovf = if leaf.read_slot(slot_idx).is_overflow() {
+                Some(OverflowRef::from_bytes(leaf.val_at(slot_idx))?)
+            } else {
+                None
+            };
             let removed = leaf.delete_at(slot_idx);
             debug_assert!(removed);
-            leaf.live_bytes() < MIN_FILL
+            (leaf.live_bytes() < MIN_FILL, old_ovf)
         };
 
+        if let Some(ovf) = old_ovf {
+            free_overflow_chain(&*self.pool, ovf.head)?;
+        }
         if underfull && depth > 0 {
             self.rebalance_up(&path[..depth])?;
         }
@@ -405,6 +685,7 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
         left_id: PageId,
         key: &[u8],
         val: &[u8],
+        is_overflow: bool,
     ) -> Result<(StackKey, PageId), BTreeError> {
         struct Plan {
             at: usize,
@@ -450,7 +731,7 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
         };
 
         let Some(plan) = plan else {
-            return self.split_leaf_via_scratch(left_id, key, val);
+            return self.split_leaf_via_scratch(left_id, key, val, is_overflow);
         };
 
         let right_id = self.pool.alloc(PageType::Leaf)?;
@@ -468,12 +749,17 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             left.split_off(plan.at, &mut right);
             left.header_mut().next_page = right_id;
 
-            let inserted = if plan.append {
-                right.append(key, val)
-            } else if plan.new_to_right {
-                right.insert(key, val)
+            let flags = if is_overflow {
+                LeafSlot::FLAG_OVERFLOW
             } else {
-                left.insert(key, val)
+                0
+            };
+            let inserted = if plan.append {
+                right.append_with_flags(key, val, flags)
+            } else if plan.new_to_right {
+                right.insert_entry(key, val, is_overflow).map(|_| ())
+            } else {
+                left.insert_entry(key, val, is_overflow).map(|_| ())
             };
             inserted.expect("destination half was checked to fit");
 
@@ -493,6 +779,7 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
         left_id: PageId,
         key: &[u8],
         val: &[u8],
+        is_overflow: bool,
     ) -> Result<(StackKey, PageId), BTreeError> {
         let mut scratch_raw = RawPage::<SCRATCH_SIZE>::new();
         let mut scratch = {
@@ -510,13 +797,13 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
                 }
 
                 scratch
-                    .insert(left.key_at(i), left.val_at(i))
+                    .insert_entry(left.key_at(i), left.val_at(i), slot.is_overflow())
                     .expect("scratch page always fits");
             }
             (header.previous_page, header.next_page)
         };
 
-        scratch.insert(key, val)?;
+        scratch.insert_entry(key, val, is_overflow)?;
 
         let count = scratch.slot_count();
         debug_assert!(count >= 2);
@@ -554,16 +841,18 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             right_header.next_page = old_next;
             right_header.write(&mut *right_raw);
 
-            let mut left = LeafPage::open(left_raw)?;
+            let mut left = LeafPage::open(&mut *left_raw)?;
             for i in 0..mid {
-                left.insert(scratch.key_at(i), scratch.val_at(i))
+                let ovf = scratch.read_slot(i).is_overflow();
+                left.insert_entry(scratch.key_at(i), scratch.val_at(i), ovf)
                     .expect("left half must fit");
             }
 
-            let mut right = LeafPage::open(right_raw)?;
+            let mut right = LeafPage::open(&mut *right_raw)?;
             for i in mid..count {
+                let ovf = scratch.read_slot(i).is_overflow();
                 right
-                    .insert(scratch.key_at(i), scratch.val_at(i))
+                    .insert_entry(scratch.key_at(i), scratch.val_at(i), ovf)
                     .expect("right half must fit");
             }
         }
@@ -725,7 +1014,9 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             match Page::open(&*lg)? {
                 Page::Leaf(l) => (true, l.live_bytes()),
                 Page::Internal(l) => (false, l.used_bytes()),
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Meta(_) | Page::Overflow(_) => {
+                    return Err(BTreeError::Page(PageError::InvalidPageType));
+                }
             }
         };
         let (right_is_leaf, right_size) = {
@@ -733,7 +1024,9 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             match Page::open(&*rg)? {
                 Page::Leaf(r) => (true, r.live_bytes()),
                 Page::Internal(r) => (false, r.used_bytes()),
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Meta(_) | Page::Overflow(_) => {
+                    return Err(BTreeError::Page(PageError::InvalidPageType));
+                }
             }
         };
 
@@ -755,15 +1048,18 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             }
 
             match Page::open(&mut *left_raw)? {
-                Page::Meta(_) => return Err(BTreeError::Page(PageError::InvalidPageType)),
+                Page::Meta(_) | Page::Overflow(_) => {
+                    return Err(BTreeError::Page(PageError::InvalidPageType));
+                }
                 Page::Leaf(mut left) => {
                     let right = LeafPage::open(&*right_raw)?;
                     left.compact();
                     for i in 0..right.slot_count() {
-                        if right.read_slot(i).is_tombstone() {
+                        let slot = *right.read_slot(i);
+                        if slot.is_tombstone() {
                             continue;
                         }
-                        left.append(right.key_at(i), right.val_at(i))
+                        left.append_with_flags(right.key_at(i), right.val_at(i), slot.flags)
                             .expect("live bytes were checked to fit");
                     }
                     let next = right.header().next_page;
@@ -819,6 +1115,98 @@ fn unswizzle_internal<S: PageStore>(
     Ok(())
 }
 
+fn write_overflow_chain<S: PageStore>(
+    pool: &BufferPool<S>,
+    val: &[u8],
+) -> Result<OverflowRef, BTreeError> {
+    const CHUNK: usize = OverflowPage::<&RawPage>::USABLE;
+    let total_len = val.len() as u64;
+
+    let mut next_page = NULL_PAGE_ID;
+    let mut allocated = Vec::with_capacity(val.len().div_ceil(CHUNK));
+
+    for chunk in val.chunks(CHUNK).rev() {
+        let pid = match pool.alloc(PageType::Overflow) {
+            Ok(id) => id,
+            Err(e) => {
+                for id in allocated {
+                    let _ = pool.free(id);
+                }
+                return Err(e.into());
+            }
+        };
+        allocated.push(pid);
+
+        let mut guard = pool.pin_exclusive(pid)?;
+        OverflowPage::init(&mut *guard, next_page, chunk);
+        next_page = pid;
+    }
+
+    Ok(OverflowRef {
+        total_len,
+        head: next_page,
+    })
+}
+
+fn read_overflow_chain<S: PageStore>(
+    pool: &BufferPool<S>,
+    ovf: OverflowRef,
+) -> Result<Vec<u8>, BTreeError> {
+    let total =
+        usize::try_from(ovf.total_len).map_err(|_| BTreeError::Page(PageError::CorruptedPage))?;
+    let mut out = Vec::with_capacity(total);
+    let mut curr = ovf.head;
+    let mut remaining = total;
+    let limit = pool.page_count();
+    let mut hops = 0u64;
+
+    while remaining > 0 {
+        hops += 1;
+        if curr == NULL_PAGE_ID || curr >= limit || hops > limit {
+            return Err(BTreeError::Page(PageError::CorruptedPage));
+        }
+        let guard = pool.pin_shared(curr)?;
+        let page = OverflowPage::open(&*guard)?;
+        let take = remaining.min(OverflowPage::<&RawPage>::USABLE);
+        out.extend_from_slice(page.payload(take));
+        remaining -= take;
+        curr = page.header().next_page;
+    }
+
+    if curr != NULL_PAGE_ID {
+        return Err(BTreeError::Page(PageError::CorruptedPage));
+    }
+    Ok(out)
+}
+
+fn collect_overflow_chain<S: PageStore>(
+    pool: &BufferPool<S>,
+    head: PageId,
+    out: &mut Vec<PageId>,
+) -> Result<(), BTreeError> {
+    let limit = pool.page_count();
+    let mut curr = head;
+    while curr != NULL_PAGE_ID {
+        if curr == META_PAGE_ID || curr >= limit || out.len() as u64 >= limit {
+            return Err(BTreeError::Page(PageError::CorruptedPage));
+        }
+        out.push(curr);
+        let guard = pool.pin_shared(curr)?;
+        let page = OverflowPage::open(&*guard)?;
+        curr = page.header().next_page;
+    }
+    Ok(())
+}
+
+fn free_overflow_chain<S: PageStore>(pool: &BufferPool<S>, head: PageId) -> Result<(), BTreeError> {
+    let mut ids = Vec::new();
+    collect_overflow_chain(pool, head, &mut ids)?;
+    for id in ids {
+        pool.free(id)?;
+    }
+    Ok(())
+}
+
 pub struct BTreeIter<'a, S: PageStore, K: ?Sized, R> {
     pool: &'a BufferPool<S>,
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
@@ -846,7 +1234,7 @@ where
 
         let slot_count = leaf.slot_count();
         for idx in start_slot..slot_count {
-            let Some((k, v)) = leaf.entry_at(idx) else {
+            let Some((k, v, is_overflow)) = leaf.entry_at_with_flags(idx) else {
                 continue;
             };
             let in_end = match self.range.end_bound() {
@@ -858,7 +1246,14 @@ where
                 self.finished = true;
                 return Ok(());
             }
-            self.buf.push_back((k.to_vec(), v.to_vec()));
+            let val = if is_overflow {
+                let ovf = OverflowRef::from_bytes(v)?;
+                read_overflow_chain(self.pool, ovf)?
+            } else {
+                v.to_vec()
+            };
+
+            self.buf.push_back((k.to_vec(), val));
         }
 
         if self.next_leaf == NULL_PAGE_ID {
