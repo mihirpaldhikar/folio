@@ -19,10 +19,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
+use crate::page;
 use crate::page::{
-    InternalPage, LeafPage, LeafSlot, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, META_PAGE_ID,
-    MIN_FILL, NULL_PAGE_ID, OverflowPage, OverflowRef, PAGE_HEADER_SIZE, PAGE_SIZE, Page,
-    PageError, PageHeader, PageId, PageStore, PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
+    InternalPage, LeafPage, LeafSlot, MAX_INLINE_VAL_SIZE, MAX_KEY_SIZE, MERGE_LIMIT, MIN_FILL,
+    NULL_PAGE_ID, OverflowPage, OverflowRef, PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageError,
+    PageHeader, PageId, PageStore, PageType, RawPage, SCRATCH_SIZE, SLOT_SIZE,
 };
 use crate::pool::{BufferError, BufferPool, ExclusiveGuard, SharedGuard, ValueGuard};
 use std::collections::VecDeque;
@@ -462,7 +463,7 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
         let mut out = Vec::new();
         let mut stack = vec![self.root()];
         while let Some(id) = stack.pop() {
-            if id == META_PAGE_ID || id >= limit || out.len() as u64 >= limit {
+            if page::is_meta_page(id) || id >= limit || out.len() as u64 >= limit {
                 return Err(BTreeError::Page(PageError::CorruptedPage));
             }
             out.push(id);
@@ -1387,7 +1388,7 @@ fn collect_overflow_chain<S: PageStore>(
     let limit = pool.page_count();
     let mut curr = head;
     while curr != NULL_PAGE_ID {
-        if curr == META_PAGE_ID || curr >= limit || out.len() as u64 >= limit {
+        if page::is_meta_page(curr) || curr >= limit || out.len() as u64 >= limit {
             return Err(BTreeError::Page(PageError::CorruptedPage));
         }
         out.push(curr);

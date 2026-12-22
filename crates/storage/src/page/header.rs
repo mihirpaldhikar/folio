@@ -33,6 +33,7 @@ pub(crate) struct PageHeader {
     pub(crate) next_page: PageId,      // 8 bytes
     pub(crate) previous_page: PageId,  // 8 bytes
     pub(crate) leftmost_child: PageId, // 8 bytes
+    pub(crate) page_lsn: u64,          // 8 bytes
     pub(crate) free_start: u16,        // 2 bytes
     pub(crate) free_end: u16,          // 2 bytes
     pub(crate) page_type: u8,          // 1 byte
@@ -63,6 +64,7 @@ impl PageHeader {
             next_page: NULL_PAGE_ID,
             previous_page: NULL_PAGE_ID,
             leftmost_child: NULL_PAGE_ID,
+            page_lsn: 0,
             slot_count: 0,
             free_start: PAGE_HEADER_SIZE as u16,
             free_end: page_size as u16,

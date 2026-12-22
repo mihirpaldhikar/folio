@@ -30,7 +30,9 @@ use crate::pod::Pod;
 pub(crate) use header::PageHeader;
 pub(crate) use internal::InternalPage;
 pub(crate) use leaf::{LeafPage, LeafSlot};
-pub(crate) use meta::{MetaData, MetaPage};
+pub(crate) use meta::{
+    INITIAL_CATALOG_ROOT, META_PAGE_A, META_PAGE_B, MetaData, MetaPage, is_meta_page,
+};
 pub(crate) use overflow::{OVERFLOW_REF_SIZE, OverflowPage, OverflowRef};
 use std::ops::{Deref, DerefMut};
 pub use store::{DiskStore, MemoryStore, PageStore};
@@ -42,7 +44,7 @@ pub const PAGE_SIZE: usize = 4096;
 pub const SCRATCH_SIZE: usize = 2 * PAGE_SIZE;
 
 /// Represents the size occupied by the page header in the page.
-pub const PAGE_HEADER_SIZE: usize = 40;
+pub const PAGE_HEADER_SIZE: usize = 48;
 
 /// Represents the version of the page. Breaking changes must bump the version.
 pub const FILE_VERSION: u32 = 1;
@@ -70,7 +72,7 @@ pub(crate) const MERGE_LIMIT: usize = USABLE * 3 / 4;
 const CHECKSUM_START: usize = std::mem::offset_of!(PageHeader, checksum);
 const CHECKSUM_END: usize = CHECKSUM_START + size_of::<u32>();
 
-pub(crate) const METADATA_SIZE: usize = 64;
+pub(crate) const METADATA_SIZE: usize = 72;
 pub(crate) const METADATA_START: usize = PAGE_HEADER_SIZE;
 pub(crate) const METADATA_END: usize = METADATA_START + METADATA_SIZE;
 

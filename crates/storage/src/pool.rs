@@ -24,9 +24,10 @@ mod guard;
 mod latch;
 mod swip;
 
+use crate::page;
 use crate::page::{
-    META_PAGE_ID, MetaData, MetaPage, NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, PageError,
-    PageHeader, PageId, PageStore, PageType, RawPage,
+    INITIAL_CATALOG_ROOT, META_PAGE_A, META_PAGE_B, MetaData, MetaPage, NULL_PAGE_ID,
+    PAGE_HEADER_SIZE, PAGE_SIZE, PageError, PageHeader, PageId, PageStore, PageType, RawPage,
 };
 use crate::pool::frame::{BufferFrame, FrameState, ParentSwip};
 pub(crate) use crate::pool::guard::{ExclusiveGuard, SharedGuard, TreeValueGuard, ValueGuard};
@@ -151,23 +152,26 @@ impl<S: PageStore> BufferPool<S> {
 
         let existing_pages = store.page_count();
         let (meta, meta_dirty, init_catalog) = if existing_pages == 0 {
-            let meta_id = store.allocate_page()?;
-            debug_assert_eq!(meta_id, META_PAGE_ID);
-            let cat_id = store.allocate_page()?;
-            let m = MetaData::new::<PAGE_SIZE>();
-            debug_assert_eq!(cat_id, m.catalog_root);
-            debug_assert_eq!(m.page_count, 2);
+            let start = store.allocate_pages(3)?;
+            debug_assert_eq!(start, 0);
+
+            let mut m = MetaData::new::<PAGE_SIZE>();
+            debug_assert_eq!(m.catalog_root, INITIAL_CATALOG_ROOT);
+            debug_assert_eq!(m.page_count, 3);
+            m.sequence = 1;
             m.check_invariants()?;
+
+            let mut raw = RawPage::new();
+            MetaPage::create(&mut raw, m);
+            raw.update_checksum();
+            store.write_page(Self::meta_slot_for_sequence(m.sequence), &raw)?;
+
             (m, true, true)
         } else {
-            let mut raw = RawPage::new();
-            store.read_page(META_PAGE_ID, &mut raw)?;
-            raw.verify_checksum()?;
-            let m = *MetaPage::open(&raw)?.metadata();
-            m.check_invariants()?;
-            assert_eq!(
-                m.page_count, existing_pages,
-                "medium page count ({existing_pages}) != metadata ({})",
+            let m = Self::load_latest_meta(&store)?;
+            assert!(
+                existing_pages >= m.page_count,
+                "medium page count ({existing_pages}) < metadata ({})",
                 m.page_count
             );
             (m, false, false)
@@ -221,7 +225,7 @@ impl<S: PageStore> BufferPool<S> {
 
     pub fn free(&self, page_id: PageId) -> Result<(), BufferError> {
         assert_ne!(page_id, NULL_PAGE_ID, "cannot free NULL_PAGE_ID");
-        assert_ne!(page_id, META_PAGE_ID, "cannot free the meta page");
+        assert!(!page::is_meta_page(page_id), "cannot free the meta page");
 
         let _fl = self.freelist_lock.lock();
 
@@ -314,6 +318,7 @@ impl<S: PageStore> BufferPool<S> {
                         let _ = write_swip_raw(&mut copy, offset, Swip::from_page_id(child_pid));
                     }
                 }
+                PageHeader::read_mut(&mut copy)?.page_lsn = f.page_lsn.load(Ordering::Acquire);
                 copy.update_checksum();
                 batch.push((page_id, copy));
                 flushed_frames.push(f.index);
@@ -334,7 +339,8 @@ impl<S: PageStore> BufferPool<S> {
                 let mut meta_raw = RawPage::new();
                 MetaPage::create(&mut meta_raw, st.meta);
                 meta_raw.update_checksum();
-                self.medium.write_page(META_PAGE_ID, &meta_raw)?;
+                let target = Self::meta_slot_for_sequence(st.meta.sequence);
+                self.medium.write_page(target, &meta_raw)?;
                 st.meta_dirty = false;
             }
         }
@@ -615,7 +621,7 @@ impl<S: PageStore> BufferPool<S> {
 
     pub(crate) fn set_catalog_root(&self, root: PageId) {
         let mut st = self.state.lock();
-        assert!(root != META_PAGE_ID && root < st.meta.page_count);
+        assert!(!page::is_meta_page(root) && root < st.meta.page_count);
         st.meta.catalog_root = root;
         st.meta_dirty = true;
     }
@@ -724,6 +730,41 @@ impl<S: PageStore> BufferPool<S> {
 }
 
 impl<S: PageStore> BufferPool<S> {
+    fn load_latest_meta(store: &S) -> Result<MetaData, BufferError> {
+        let mut best: Option<MetaData> = None;
+
+        for meta_pid in [META_PAGE_A, META_PAGE_B] {
+            let mut raw = RawPage::new();
+            if store.read_page(meta_pid, &mut raw).is_err() {
+                continue;
+            }
+            if raw.verify_checksum().is_err() {
+                continue;
+            }
+            let Ok(mut page) = MetaPage::open(&raw) else {
+                continue;
+            };
+            let meta = *page.metadata();
+            if meta.check_invariants().is_err() {
+                continue;
+            }
+            if best.map_or(true, |cur| meta.sequence > cur.sequence) {
+                best = Some(meta);
+            }
+        }
+
+        best.ok_or(BufferError::Page(PageError::CorruptedPage))
+    }
+
+    #[inline]
+    fn meta_slot_for_sequence(sequence: u64) -> PageId {
+        if (sequence & 1) == 0 {
+            META_PAGE_A
+        } else {
+            META_PAGE_B
+        }
+    }
+
     fn fetch_frame(&self, page_id: PageId) -> Result<&BufferFrame, BufferError> {
         self.fetch_frame_inner(page_id, false)
     }
@@ -746,6 +787,7 @@ impl<S: PageStore> BufferPool<S> {
             frame.set_state(FrameState::Hot);
             unsafe { *frame.parent.get() = None };
             frame.dirty.store(true, Ordering::Release);
+            frame.page_lsn.store(0, Ordering::Release);
             frame.swizzled_children.store(0, Ordering::Release);
             st.hot_table.insert(page_id, frame_idx);
         }
@@ -758,8 +800,8 @@ impl<S: PageStore> BufferPool<S> {
         page_id: PageId,
         exclusive: bool,
     ) -> Result<&BufferFrame, BufferError> {
-        debug_assert_ne!(
-            page_id, META_PAGE_ID,
+        debug_assert!(
+            !page::is_meta_page(page_id),
             "page 0 is only accessed through the pool's meta API"
         );
 
@@ -844,6 +886,9 @@ impl<S: PageStore> BufferPool<S> {
                 let buf = unsafe { &mut *frame.data.get() };
                 self.medium.read_page(page_id, buf)?;
                 buf.verify_checksum()?;
+                frame
+                    .page_lsn
+                    .store(PageHeader::read(buf)?.page_lsn, Ordering::Release);
                 Ok(())
             })();
 
@@ -944,6 +989,8 @@ impl<S: PageStore> BufferPool<S> {
             for v in &batch {
                 if v.dirty {
                     let data = unsafe { &mut *self.frames[v.idx].data.get() };
+                    PageHeader::read_mut(data)?.page_lsn =
+                        self.frames[v.idx].page_lsn.load(Ordering::Acquire);
                     data.update_checksum();
                     dirty_pages.push((v.pid, &*data));
                 }

@@ -26,6 +26,10 @@ use crate::page::{
 use crate::pod::Pod;
 use std::ops::{Deref, DerefMut};
 
+pub const META_PAGE_A: PageId = 0;
+pub const META_PAGE_B: PageId = 1;
+pub const INITIAL_CATALOG_ROOT: PageId = 2;
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct MetaData {
@@ -33,6 +37,7 @@ pub(crate) struct MetaData {
     pub(crate) version: u32,          // 4 bytes
     pub(crate) page_size: u32,        // 4 bytes
     pub(crate) sequence: u64,         // 8 bytes
+    pub(crate) checkpoint_lsn: u64,   // 8 bytes
     pub(crate) catalog_root: PageId,  // 8 bytes
     pub(crate) freelist_head: PageId, // 8 bytes
     pub(crate) freelist_count: u64,   // 8 bytes
@@ -53,11 +58,12 @@ impl MetaData {
             magic: FILE_MAGIC,
             version: FILE_VERSION,
             page_size: CAPACITY as u32,
-            sequence: 1,
-            catalog_root: 1,
+            sequence: 0,
+            checkpoint_lsn: 0,
+            catalog_root: INITIAL_CATALOG_ROOT,
             freelist_head: NULL_PAGE_ID,
             freelist_count: 0,
-            page_count: 2,
+            page_count: 3,
             next_tree_id: 1,
         }
     }
@@ -109,9 +115,9 @@ impl MetaData {
 
     pub(crate) fn check_invariants(&self) -> Result<(), PageError> {
         let ok = self.sequence >= 1
-            && self.page_count >= 2
+            && self.page_count >= 3
             && self.catalog_root != NULL_PAGE_ID
-            && self.catalog_root != 0
+            && !is_meta_page(self.catalog_root)
             && self.catalog_root < self.page_count
             && (self.freelist_head == NULL_PAGE_ID
                 || (self.freelist_head != 0
@@ -126,6 +132,11 @@ impl MetaData {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct MetaPage<P, const CAPACITY: usize = PAGE_SIZE>(pub(crate) P);
+
+#[inline]
+pub(crate) const fn is_meta_page(id: PageId) -> bool {
+    id == META_PAGE_A || id == META_PAGE_B
+}
 
 impl<P, const CAPACITY: usize> MetaPage<P, CAPACITY> {
     pub(crate) const USABLE: usize = CAPACITY - PAGE_HEADER_SIZE;
