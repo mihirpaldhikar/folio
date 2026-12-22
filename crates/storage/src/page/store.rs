@@ -33,6 +33,17 @@ pub trait PageStore: Send + Sync {
     /// Extend the underlying medium by one page and return its PageId.
     fn allocate_page(&self) -> io::Result<PageId>;
 
+    fn allocate_pages(&self, count: u64) -> io::Result<PageId> {
+        if count == 0 {
+            return Ok(self.page_count());
+        }
+        let first = self.allocate_page()?;
+        for _ in 1..count {
+            self.allocate_page()?;
+        }
+        Ok(first)
+    }
+
     /// Read the contents of `page_id` into `buf`.
     fn read_page(&self, page_id: PageId, buf: &mut RawPage) -> io::Result<()>;
 
@@ -72,6 +83,17 @@ impl PageStore for MemoryStore {
         let mut pages = self.pages.write();
         let id = pages.len() as PageId;
         pages.push(RawPage::new());
+        Ok(id)
+    }
+
+    fn allocate_pages(&self, count: u64) -> io::Result<PageId> {
+        let n = usize::try_from(count)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "page count overflow"))?;
+        let mut pages = self.pages.write();
+        let len = pages.len();
+        let id = len as PageId;
+        pages.reserve(n);
+        pages.resize_with(len + n, RawPage::new);
         Ok(id)
     }
 
@@ -186,6 +208,35 @@ impl PageStore for DiskStore {
         }
 
         self.page_count.store(id + 1, Ordering::Release);
+        Ok(id)
+    }
+
+    fn allocate_pages(&self, count: u64) -> io::Result<PageId> {
+        if count == 0 {
+            return Ok(self.page_count.load(Ordering::Acquire));
+        }
+        let _guard = self.alloc_lock.lock();
+        let id = self.page_count.load(Ordering::Acquire);
+        let new_count = id
+            .checked_add(count)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "page count overflow"))?;
+        let phys = self.physical_pages.load(Ordering::Relaxed);
+
+        if new_count > phys {
+            const CHUNK: u64 = 256;
+            let new_phys = if count >= CHUNK {
+                new_count
+            } else {
+                new_count.max(id + CHUNK)
+            };
+            let new_len = new_phys
+                .checked_mul(PAGE_SIZE as u64)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file size overflow"))?;
+            self.file.set_len(new_len)?;
+            self.physical_pages.store(new_phys, Ordering::Relaxed);
+        }
+
+        self.page_count.store(new_count, Ordering::Release);
         Ok(id)
     }
 

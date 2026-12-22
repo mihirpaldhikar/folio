@@ -496,14 +496,13 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             RootLocation::Tree(r) => *r = root,
         }
     }
-
     pub fn insert(&mut self, key: &[u8], val: &[u8]) -> Result<(), BTreeError> {
         if key.len() > MAX_KEY_SIZE {
             return Err(BTreeError::Page(PageError::EntryTooLarge));
         }
 
         let is_overflow = val.len() > MAX_INLINE_VAL_SIZE;
-        let mut uncommitted_ovf = if is_overflow {
+        let uncommitted_ovf = if is_overflow {
             Some(write_overflow_chain(&*self.pool, val)?)
         } else {
             None
@@ -514,6 +513,40 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
             None => val,
         };
 
+        self.insert_prepared(key, stored_val, is_overflow, uncommitted_ovf)
+    }
+
+    pub fn insert_reader(
+        &mut self,
+        key: &[u8],
+        total_len: u64,
+        reader: &mut impl std::io::Read,
+    ) -> Result<(), BTreeError> {
+        if key.len() > MAX_KEY_SIZE {
+            return Err(BTreeError::Page(PageError::EntryTooLarge));
+        }
+
+        if total_len <= MAX_INLINE_VAL_SIZE as u64 {
+            let mut inline_buf = [0u8; MAX_INLINE_VAL_SIZE];
+            let len = total_len as usize;
+            reader
+                .read_exact(&mut inline_buf[..len])
+                .map_err(BufferError::Io)?;
+            return self.insert_prepared(key, &inline_buf[..len], false, None);
+        }
+
+        let ovf = write_overflow_stream(&*self.pool, total_len, reader)?;
+        let ovf_bytes = ovf.to_bytes();
+        self.insert_prepared(key, &ovf_bytes, true, Some(ovf))
+    }
+
+    fn insert_prepared(
+        &mut self,
+        key: &[u8],
+        stored_val: &[u8],
+        is_overflow: bool,
+        mut uncommitted_ovf: Option<OverflowRef>,
+    ) -> Result<(), BTreeError> {
         let res: Result<(), BTreeError> = (|| {
             let mut path = [NULL_PAGE_ID; MAX_DEPTH];
             let mut depth = 0usize;
@@ -575,15 +608,16 @@ impl<S: PageStore, P: Deref<Target = BufferPool<S>>> BTree<P> {
                 match parent_id {
                     None => {
                         let old_root = self.root();
-                        let new_root = self.pool.alloc(PageType::Internal)?;
-                        {
-                            let mut root_guard = self.pool.pin_exclusive(new_root)?;
+                        let new_root = {
+                            let mut root_guard = self.pool.alloc_pinned(PageType::Internal)?;
+                            let new_root_id = root_guard.page_id();
                             let mut root_page = InternalPage::open(&mut *root_guard)?;
                             root_page.set_leftmost_child(old_root);
                             root_page
                                 .insert(&separator_key, right_id)
                                 .expect("fresh root always fits one key");
-                        }
+                            new_root_id
+                        };
                         self.set_root(new_root);
                     }
                     Some(parent_id) => {
@@ -1120,32 +1154,198 @@ fn write_overflow_chain<S: PageStore>(
     val: &[u8],
 ) -> Result<OverflowRef, BTreeError> {
     const CHUNK: usize = OverflowPage::<&RawPage>::USABLE;
+    const BULK_THRESHOLD: usize = 32;
+
     let total_len = val.len() as u64;
+    let total_chunks = val.len().div_ceil(CHUNK);
 
-    let mut next_page = NULL_PAGE_ID;
-    let mut allocated = Vec::with_capacity(val.len().div_ceil(CHUNK));
+    let mut tail_next = NULL_PAGE_ID;
+    let mut freelist_used = 0usize;
 
-    for chunk in val.chunks(CHUNK).rev() {
-        let pid = match pool.alloc(PageType::Overflow) {
+    if pool.metadata().freelist_count > 0 {
+        for chunk in val.chunks(CHUNK).rev() {
+            let Some(mut guard) = pool
+                .try_alloc_freelist_pinned(PageType::Overflow)
+                .inspect_err(|_| {
+                    let _ = free_overflow_chain(pool, tail_next);
+                })?
+            else {
+                break;
+            };
+            OverflowPage::init(&mut *guard, tail_next, chunk);
+            tail_next = guard.page_id();
+            freelist_used += 1;
+        }
+    }
+
+    let remaining_chunks = total_chunks - freelist_used;
+    if remaining_chunks == 0 {
+        return Ok(OverflowRef {
+            total_len,
+            head: tail_next,
+        });
+    }
+
+    let remaining_bytes = if freelist_used == 0 {
+        val
+    } else {
+        &val[..remaining_chunks * CHUNK]
+    };
+
+    if remaining_chunks >= BULK_THRESHOLD {
+        let start_pid = match pool.alloc_contiguous_pages(remaining_chunks as u64) {
             Ok(id) => id,
             Err(e) => {
-                for id in allocated {
-                    let _ = pool.free(id);
-                }
+                let _ = free_overflow_chain(pool, tail_next);
                 return Err(e.into());
             }
         };
-        allocated.push(pid);
 
-        let mut guard = pool.pin_exclusive(pid)?;
-        OverflowPage::init(&mut *guard, next_page, chunk);
-        next_page = pid;
+        if let Err(e) = pool.write_bulk_overflow(start_pid, tail_next, remaining_bytes, CHUNK) {
+            for offset in 0..remaining_chunks as u64 {
+                let _ = pool.free(start_pid + offset);
+            }
+            let _ = free_overflow_chain(pool, tail_next);
+            return Err(e.into());
+        }
+
+        return Ok(OverflowRef {
+            total_len,
+            head: start_pid,
+        });
+    }
+
+    for chunk in remaining_bytes.chunks(CHUNK).rev() {
+        let mut guard = match pool.alloc_pinned(PageType::Overflow) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = free_overflow_chain(pool, tail_next);
+                return Err(e.into());
+            }
+        };
+        OverflowPage::init(&mut *guard, tail_next, chunk);
+        tail_next = guard.page_id();
     }
 
     Ok(OverflowRef {
         total_len,
-        head: next_page,
+        head: tail_next,
     })
+}
+
+fn write_overflow_stream<S: PageStore>(
+    pool: &BufferPool<S>,
+    total_len: u64,
+    reader: &mut impl io::Read,
+) -> Result<OverflowRef, BTreeError> {
+    const CHUNK: usize = OverflowPage::<&RawPage>::USABLE;
+    const BULK_THRESHOLD: usize = 32;
+
+    let total_chunks = usize::try_from(total_len.div_ceil(CHUNK as u64))
+        .map_err(|_| BTreeError::Page(PageError::EntryTooLarge))?;
+
+    let mut head = NULL_PAGE_ID;
+    let mut prev_guard: Option<ExclusiveGuard<'_>> = None;
+    let mut freelist_used = 0usize;
+    let mut remaining = total_len;
+    let mut chunk_buf = [0u8; CHUNK];
+
+    if pool.metadata().freelist_count > 0 {
+        while freelist_used < total_chunks {
+            let Some(mut guard) = pool.try_alloc_freelist_pinned(PageType::Overflow)? else {
+                break;
+            };
+            let take = remaining.min(CHUNK as u64) as usize;
+            if let Err(e) = reader.read_exact(&mut chunk_buf[..take]) {
+                let pid = guard.page_id();
+                drop(guard);
+                drop(prev_guard);
+                let _ = pool.free(pid);
+                if head != NULL_PAGE_ID {
+                    let _ = free_overflow_chain(pool, head);
+                }
+                return Err(BufferError::Io(e).into());
+            }
+
+            let pid = guard.page_id();
+            OverflowPage::init(&mut *guard, NULL_PAGE_ID, &chunk_buf[..take]);
+            if let Some(mut prev) = prev_guard.take() {
+                OverflowPage(&mut *prev).header_mut().next_page = pid;
+            } else {
+                head = pid;
+            }
+            prev_guard = Some(guard);
+            freelist_used += 1;
+            remaining -= take as u64;
+        }
+    }
+
+    let remaining_chunks = total_chunks - freelist_used;
+    if remaining_chunks == 0 {
+        return Ok(OverflowRef { total_len, head });
+    }
+
+    if remaining_chunks >= BULK_THRESHOLD {
+        let start_pid = match pool.alloc_contiguous_pages(remaining_chunks as u64) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(prev_guard);
+                if head != NULL_PAGE_ID {
+                    let _ = free_overflow_chain(pool, head);
+                }
+                return Err(e.into());
+            }
+        };
+
+        if let Err(e) =
+            pool.write_bulk_overflow_reader(start_pid, NULL_PAGE_ID, remaining, CHUNK, reader)
+        {
+            drop(prev_guard);
+            if head != NULL_PAGE_ID {
+                let _ = free_overflow_chain(pool, head);
+            }
+            return Err(e.into());
+        }
+
+        if let Some(mut prev) = prev_guard.take() {
+            OverflowPage(&mut *prev).header_mut().next_page = start_pid;
+        } else {
+            head = start_pid;
+        }
+        return Ok(OverflowRef { total_len, head });
+    }
+
+    for _ in 0..remaining_chunks {
+        let take = remaining.min(CHUNK as u64) as usize;
+        if let Err(e) = reader.read_exact(&mut chunk_buf[..take]) {
+            drop(prev_guard);
+            if head != NULL_PAGE_ID {
+                let _ = free_overflow_chain(pool, head);
+            }
+            return Err(BufferError::Io(e).into());
+        }
+        let mut guard = match pool.alloc_pinned(PageType::Overflow) {
+            Ok(g) => g,
+            Err(e) => {
+                drop(prev_guard);
+                if head != NULL_PAGE_ID {
+                    let _ = free_overflow_chain(pool, head);
+                }
+                return Err(e.into());
+            }
+        };
+        let pid = guard.page_id();
+        OverflowPage::init(&mut *guard, NULL_PAGE_ID, &chunk_buf[..take]);
+        if let Some(mut prev) = prev_guard.take() {
+            OverflowPage(&mut *prev).header_mut().next_page = pid;
+        } else {
+            head = pid;
+        }
+        prev_guard = Some(guard);
+        remaining -= take as u64;
+    }
+
+    Ok(OverflowRef { total_len, head })
 }
 
 fn read_overflow_chain<S: PageStore>(

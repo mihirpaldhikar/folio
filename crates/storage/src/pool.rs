@@ -25,8 +25,8 @@ mod latch;
 mod swip;
 
 use crate::page::{
-    META_PAGE_ID, MetaData, MetaPage, NULL_PAGE_ID, PAGE_SIZE, PageError, PageHeader, PageId,
-    PageStore, PageType, RawPage,
+    META_PAGE_ID, MetaData, MetaPage, NULL_PAGE_ID, PAGE_HEADER_SIZE, PAGE_SIZE, PageError,
+    PageHeader, PageId, PageStore, PageType, RawPage,
 };
 use crate::pool::frame::{BufferFrame, FrameState, ParentSwip};
 pub(crate) use crate::pool::guard::{ExclusiveGuard, SharedGuard, TreeValueGuard, ValueGuard};
@@ -216,59 +216,7 @@ impl<S: PageStore> BufferPool<S> {
     }
 
     pub fn alloc(&self, page_type: PageType) -> Result<PageId, BufferError> {
-        assert!(
-            !matches!(page_type, PageType::Free | PageType::Meta),
-            "alloc of {page_type:?} is not allowed"
-        );
-        let _fl = self.freelist_lock.lock();
-        let header = PageHeader::new(page_type);
-
-        let head = {
-            let st = self.state.lock();
-            st.meta.freelist_head
-        };
-
-        let page_id = if head != NULL_PAGE_ID {
-            let mut page = self.pin_exclusive(head)?;
-            let next = {
-                let old = PageHeader::read(&*page)?;
-                assert_eq!(
-                    old.page_type(),
-                    PageType::Free,
-                    "freelist corrupted at {head}"
-                );
-                old.next_page
-            };
-            page.fill(0);
-            header.write(&mut *page);
-
-            let mut st = self.state.lock();
-            st.meta.freelist_head = next;
-            st.meta.freelist_count -= 1;
-            st.meta_dirty = true;
-            head
-        } else {
-            let id = self.medium.allocate_page()?;
-            assert_ne!(id, NULL_PAGE_ID, "page id collides with NULL_PAGE_ID");
-            assert_eq!(
-                (id & Swip::UNSWIZZLED_BIT),
-                0,
-                "page id {id} exceeds 63-bit swip space"
-            );
-
-            {
-                let mut st = self.state.lock();
-                st.meta.page_count += 1;
-                st.meta_dirty = true;
-            }
-
-            let mut page = self.pin_exclusive_new(id)?;
-            page.fill(0);
-            header.write(&mut *page);
-            id
-        };
-
-        Ok(page_id)
+        Ok(self.alloc_pinned(page_type)?.page_id())
     }
 
     pub fn free(&self, page_id: PageId) -> Result<(), BufferError> {
@@ -410,6 +358,249 @@ impl<S: PageStore> BufferPool<S> {
             hard_misses: st.hard_misses,
             evictions: st.evictions,
         }
+    }
+}
+
+impl<S: PageStore> BufferPool<S> {
+    pub(crate) fn try_alloc_freelist_pinned(
+        &self,
+        page_type: PageType,
+    ) -> Result<Option<ExclusiveGuard<'_>>, BufferError> {
+        assert!(!matches!(page_type, PageType::Free | PageType::Meta));
+        let _fl = self.freelist_lock.lock();
+        let head = self.state.lock().meta.freelist_head;
+        if head == NULL_PAGE_ID {
+            return Ok(None);
+        }
+
+        let mut page = self.pin_exclusive(head)?;
+        let next = {
+            let old = PageHeader::read(&*page)?;
+            assert_eq!(
+                old.page_type(),
+                PageType::Free,
+                "freelist corrupted at {head}"
+            );
+            old.next_page
+        };
+        page.fill(0);
+        PageHeader::new(page_type).write(&mut *page);
+
+        {
+            let mut st = self.state.lock();
+            st.meta.freelist_head = next;
+            st.meta.freelist_count -= 1;
+            st.meta_dirty = true;
+        }
+        Ok(Some(page))
+    }
+
+    pub(crate) fn alloc_pinned(
+        &self,
+        page_type: PageType,
+    ) -> Result<ExclusiveGuard<'_>, BufferError> {
+        assert!(!matches!(page_type, PageType::Free | PageType::Meta));
+        let _fl = self.freelist_lock.lock();
+        let head = self.state.lock().meta.freelist_head;
+
+        if head != NULL_PAGE_ID {
+            let mut page = self.pin_exclusive(head)?;
+            let next = {
+                let old = PageHeader::read(&*page)?;
+                assert_eq!(
+                    old.page_type(),
+                    PageType::Free,
+                    "freelist corrupted at {head}"
+                );
+                old.next_page
+            };
+            page.fill(0);
+            PageHeader::new(page_type).write(&mut *page);
+
+            let mut st = self.state.lock();
+            st.meta.freelist_head = next;
+            st.meta.freelist_count -= 1;
+            st.meta_dirty = true;
+            return Ok(page);
+        }
+
+        let id = self.medium.allocate_page()?;
+        assert_ne!(id, NULL_PAGE_ID);
+        assert_eq!(id & Swip::UNSWIZZLED_BIT, 0);
+        {
+            let mut st = self.state.lock();
+            st.meta.page_count += 1;
+            st.meta_dirty = true;
+        }
+        let mut page = self.pin_exclusive_new(id)?;
+        page.fill(0);
+        PageHeader::new(page_type).write(&mut *page);
+        Ok(page)
+    }
+
+    pub(crate) fn alloc_contiguous_pages(&self, count: u64) -> Result<PageId, BufferError> {
+        assert!(count > 0);
+        let _fl = self.freelist_lock.lock();
+        let start_id = self.medium.allocate_pages(count)?;
+        let last_id = start_id + count - 1;
+        assert_ne!(last_id, NULL_PAGE_ID);
+        assert_eq!(last_id & Swip::UNSWIZZLED_BIT, 0);
+
+        let mut st = self.state.lock();
+        st.meta.page_count += count;
+        st.meta_dirty = true;
+        Ok(start_id)
+    }
+
+    pub(crate) fn write_bulk_overflow(
+        &self,
+        start_pid: PageId,
+        tail_next: PageId,
+        bytes: &[u8],
+        chunk_size: usize,
+    ) -> Result<(), BufferError> {
+        const BATCH: usize = 64;
+        let total_pages = bytes.len().div_ceil(chunk_size);
+        let mut staging: Vec<(PageId, RawPage)> = Vec::with_capacity(BATCH.min(total_pages));
+
+        for (i, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let pid = start_pid + i as u64;
+            let next_page = if i + 1 < total_pages {
+                pid + 1
+            } else {
+                tail_next
+            };
+
+            let mut raw = RawPage::new();
+            let mut hdr = PageHeader::with_page_size(PageType::Overflow, PAGE_SIZE);
+            hdr.next_page = next_page;
+            hdr.write(&mut raw);
+            raw[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + chunk.len()].copy_from_slice(chunk);
+            raw.update_checksum();
+            staging.push((pid, raw));
+
+            if staging.len() >= BATCH {
+                let refs: Vec<(PageId, &RawPage)> =
+                    staging.iter().map(|(id, p)| (*id, p)).collect();
+                self.medium.write_pages(&refs)?;
+                staging.clear();
+            }
+        }
+
+        if !staging.is_empty() {
+            let refs: Vec<(PageId, &RawPage)> = staging.iter().map(|(id, p)| (*id, p)).collect();
+            self.medium.write_pages(&refs)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn write_bulk_overflow_reader(
+        &self,
+        start_pid: PageId,
+        tail_next: PageId,
+        total_bytes: u64,
+        chunk_size: usize,
+        reader: &mut impl std::io::Read,
+    ) -> Result<(), BufferError> {
+        const BATCH: usize = 64;
+        let total_pages = usize::try_from(total_bytes.div_ceil(chunk_size as u64))
+            .map_err(|_| BufferError::Page(PageError::EntryTooLarge))?;
+        let mut staging: Vec<(PageId, RawPage)> = Vec::with_capacity(BATCH.min(total_pages));
+        let mut remaining = total_bytes;
+        let mut flushed_pages = 0usize;
+
+        let res: Result<(), BufferError> = (|| {
+            for i in 0..total_pages {
+                let pid = start_pid + i as u64;
+                let next_page = if i + 1 < total_pages {
+                    pid + 1
+                } else {
+                    tail_next
+                };
+
+                let take = remaining.min(chunk_size as u64) as usize;
+                let mut raw = RawPage::new();
+                let mut hdr = PageHeader::with_page_size(PageType::Overflow, PAGE_SIZE);
+                hdr.next_page = next_page;
+                hdr.write(&mut raw);
+
+                reader.read_exact(&mut raw[PAGE_HEADER_SIZE..PAGE_HEADER_SIZE + take])?;
+                raw.update_checksum();
+                remaining -= take as u64;
+
+                staging.push((pid, raw));
+
+                if staging.len() >= BATCH {
+                    let refs: Vec<(PageId, &RawPage)> =
+                        staging.iter().map(|(id, p)| (*id, p)).collect();
+                    self.medium.write_pages(&refs)?;
+                    flushed_pages += staging.len();
+                    staging.clear();
+                }
+            }
+
+            if !staging.is_empty() {
+                let refs: Vec<(PageId, &RawPage)> =
+                    staging.iter().map(|(id, p)| (*id, p)).collect();
+                self.medium.write_pages(&refs)?;
+                flushed_pages += staging.len();
+                staging.clear();
+            }
+
+            Ok(())
+        })();
+
+        if res.is_err() {
+            for offset in 0..flushed_pages as u64 {
+                let _ = self.free(start_pid + offset);
+            }
+            let _ = self.free_unwritten_range(
+                start_pid + flushed_pages as u64,
+                total_pages as u64 - flushed_pages as u64,
+            );
+        }
+
+        res
+    }
+
+    fn free_unwritten_range(&self, start_pid: PageId, count: u64) -> Result<(), BufferError> {
+        if count == 0 {
+            return Ok(());
+        }
+        const BATCH: usize = 64;
+        let _fl = self.freelist_lock.lock();
+        let old_head = self.state.lock().meta.freelist_head;
+
+        let mut staging: Vec<(PageId, RawPage)> = Vec::with_capacity(BATCH.min(count as usize));
+        for i in 0..count {
+            let pid = start_pid + i;
+            let next = if i + 1 < count { pid + 1 } else { old_head };
+            let mut raw = RawPage::new();
+            let mut hdr = PageHeader::new(PageType::Free);
+            hdr.next_page = next;
+            hdr.previous_page = NULL_PAGE_ID;
+            hdr.write(&mut raw);
+            raw.update_checksum();
+            staging.push((pid, raw));
+
+            if staging.len() >= BATCH {
+                let refs: Vec<(PageId, &RawPage)> =
+                    staging.iter().map(|(id, p)| (*id, p)).collect();
+                self.medium.write_pages(&refs)?;
+                staging.clear();
+            }
+        }
+        if !staging.is_empty() {
+            let refs: Vec<(PageId, &RawPage)> = staging.iter().map(|(id, p)| (*id, p)).collect();
+            self.medium.write_pages(&refs)?;
+        }
+
+        let mut st = self.state.lock();
+        st.meta.freelist_head = start_pid;
+        st.meta.freelist_count += count;
+        st.meta_dirty = true;
+        Ok(())
     }
 }
 

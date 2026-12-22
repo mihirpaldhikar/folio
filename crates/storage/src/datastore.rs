@@ -339,6 +339,17 @@ impl<S: PageStore> DataStore<S> {
         Ok(())
     }
 
+    pub fn insert_reader(
+        &self,
+        tree: &str,
+        key: &[u8],
+        total_len: u64,
+        reader: &mut impl io::Read,
+    ) -> Result<(), DataStoreError> {
+        self.with_tree(tree, |t| t.insert_reader(key, total_len, reader))??;
+        Ok(())
+    }
+
     pub fn delete(&self, tree: &str, key: &[u8]) -> Result<(), DataStoreError> {
         self.with_tree(tree, |t| t.delete(key))??;
         Ok(())
@@ -481,12 +492,30 @@ mod tests {
             ((i.wrapping_mul(31)) ^ (i >> 13)) as u8
         }
 
+        struct PatternReader {
+            pos: usize,
+            len: usize,
+        }
+
+        impl io::Read for PatternReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = (self.len - self.pos).min(buf.len());
+                for (i, slot) in buf[..n].iter_mut().enumerate() {
+                    *slot = pattern(self.pos + i);
+                }
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
         let store = DataStore::open(MemoryStore::new(), 256).unwrap();
         store.create_tree(TREE, TreeKind::Table).unwrap();
 
         {
-            let val: Vec<u8> = (0..SIZE).map(pattern).collect();
-            store.insert(TREE, KEY, &val).unwrap();
+            let mut stream = PatternReader { pos: 0, len: SIZE };
+            store
+                .insert_reader(TREE, KEY, SIZE as u64, &mut stream)
+                .unwrap();
         }
 
         let total_pages = store.pool.page_count();
