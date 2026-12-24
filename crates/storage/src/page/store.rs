@@ -60,6 +60,11 @@ pub trait PageStore: Send + Sync {
         }
         Ok(())
     }
+
+    /// Truncate the pages
+    fn truncate_pages(&self, _new_page_count: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub struct MemoryStore {
@@ -136,6 +141,11 @@ impl PageStore for MemoryStore {
             })?;
             dst.copy_from_slice(&**buf);
         }
+        Ok(())
+    }
+
+    fn truncate_pages(&self, new_page_count: u64) -> io::Result<()> {
+        self.pages.write().truncate(new_page_count as usize);
         Ok(())
     }
 }
@@ -378,5 +388,16 @@ impl PageStore for DiskStore {
             }
             Ok(())
         }
+    }
+
+    fn truncate_pages(&self, new_page_count: u64) -> io::Result<()> {
+        let _guard = self.alloc_lock.lock();
+        let new_len = new_page_count
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file size overflow"))?;
+        self.file.set_len(new_len)?;
+        self.page_count.store(new_page_count, Ordering::Release);
+        self.physical_pages.store(new_page_count, Ordering::Relaxed);
+        Ok(())
     }
 }
