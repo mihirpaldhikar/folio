@@ -25,6 +25,7 @@ mod datastore;
 mod page;
 mod pod;
 mod pool;
+mod wal;
 
 pub use btree::{BTree, BTreeIter};
 pub use datastore::{DataStore, DataStoreError, TreeKind};
